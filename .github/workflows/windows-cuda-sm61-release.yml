@@ -1,0 +1,130 @@
+name: Windows CUDA sm_61 release
+
+# P40-optimized fork: build llama-server / llama-cli / llama-bench for Windows
+# x64 with CUDA 12.4 targeting sm_61 (Pascal: GTX 10-series, Tesla P40/P100),
+# and publish them as a GitHub release on every push to this branch.
+#
+# Uses only this repo's own conventions (windows-setup-cuda action, vcvarsall,
+# Ninja, ccache) - no external dependencies beyond GitHub-hosted runners.
+
+on:
+  push:
+    branches:
+      - master
+      - main
+      - p40-optimized
+    paths-ignore:
+      - '**.md'
+  workflow_dispatch: # allows manual triggering
+
+permissions:
+  contents: write # required to create the release
+
+concurrency:
+  group: windows-cuda-sm61-release
+  cancel-in-progress: true
+
+env:
+  GH_TOKEN: ${{ github.token }}
+
+jobs:
+  windows-cuda-sm61:
+    name: windows-cuda-sm61 (12.4, x64)
+    runs-on: windows-2022
+
+    steps:
+      - name: Clone
+        id: checkout
+        uses: actions/checkout@v6
+
+      - name: Install Cuda Toolkit
+        uses: ./.github/actions/windows-setup-cuda
+        with:
+          cuda_version: '12.4'
+          cuda_arch: x64
+
+      - name: Install Ninja
+        id: install_ninja
+        run: |
+          choco install ninja -y
+
+      - name: ccache
+        uses: ggml-org/ccache-action@v1.2.28
+        with:
+          key: win-sm61-release-${{ github.ref_name }}
+          evict-old-files: 1d
+          max-size: "2G"
+
+      - name: Build
+        id: cmake_build
+        shell: cmd
+        run: |
+          call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvarsall.bat" x64
+          cmake -S . -B build -G "Ninja Multi-Config" ^
+            -DGGML_CUDA=ON ^
+            -DCMAKE_CUDA_ARCHITECTURES=61 ^
+            -DGGML_CUDA_FORCE_MMQ=ON ^
+            -DGGML_CUDA_GRAPHS=ON ^
+            -DGGML_CUDA_CCCL_VERSION=v3.4.3 ^
+            -DGGML_NATIVE=OFF ^
+            -DLLAMA_BUILD_TESTS=OFF ^
+            -DLLAMA_BUILD_EXAMPLES=OFF ^
+            -DLLAMA_BUILD_TOOLS=ON ^
+            -DLLAMA_BUILD_SERVER=ON
+          set /A NINJA_JOBS=%NUMBER_OF_PROCESSORS%-1
+          cmake --build build --config Release -j %NINJA_JOBS% --target llama-server llama-cli llama-bench
+
+      - name: Pack artifacts
+        id: pack_artifacts
+        run: |
+          $dst = '.\dist\'
+          mkdir $dst
+          copy .\build\bin\Release\llama-server.exe $dst
+          copy .\build\bin\Release\llama-cli.exe $dst
+          copy .\build\bin\Release\llama-bench.exe $dst
+          # CUDA runtime: the user needs cudart+cublas next to the exe (or a
+          # system driver install); pack them like upstream's cudart zip
+          robocopy "${{ env.CUDA_PATH }}\bin" $dst cudart64_*.dll cublas64_*.dll cublasLt64_*.dll
+          robocopy "${{ env.CUDA_PATH }}\lib" $dst cudart64_*.dll cublas64_*.dll cublasLt64_*.dll
+          robocopy "${{ env.CUDA_PATH }}\bin\x64" $dst cudart64_*.dll cublas64_*.dll cublasLt64_*.dll
+          if ($LASTEXITCODE -le 7) { $global:LASTEXITCODE = 0 }  # robocopy exit codes 0-7 are success
+          7z a llama-bin-win-cuda-12.4-sm61-x64.zip "$dst\*"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v7
+        with:
+          path: llama-bin-win-cuda-12.4-sm61-x64.zip
+          archive: false
+
+      - name: Create/update release and upload
+        uses: softprops/action-gh-release@v2
+        with:
+          name: Windows CUDA sm_61 build (${{ github.ref_name }} ${{ github.sha }})
+          tag_name: windows-cuda-sm61-latest
+          body: |
+            Automatic build of the P40-optimized llama.cpp branch.
+
+            **Branch**: ${{ github.ref_name }}
+            **Commit**: ${{ github.sha }}
+
+            Built with CUDA 12.4, `CMAKE_CUDA_ARCHITECTURES=61` (Pascal GTX 10-series / Tesla P40), MMQ forced, CUDA graphs enabled.
+
+            ## Contents
+            - `llama-server.exe`, `llama-cli.exe`, `llama-bench.exe`
+            - CUDA 12.4 runtime DLLs (cudart, cublas, cublasLt) - extract next to the exes
+
+            ## Notes
+            - Target GPU: compute 6.1 (sm_61). Pascal only: GTX 10-series (except P100/GP100, which is sm_60) and Tesla P40. Runs with the bundled DLLs and a normal NVIDIA driver.
+            - The binary embeds this fork's Pascal patch stack; see `P40_PATCH_STACK.md` in the repo for what is included and how to A/B it.
+
+            > [!NOTE]
+            > This tag is a rolling "latest" pointer; the asset is always the newest build. Pin a specific commit by downloading from the matching workflow run's artifact instead.
+          files: llama-bin-win-cuda-12.4-sm61-x64.zip
+          generate_release_notes: false
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+
+      - name: ccache-clear
+        uses: ./.github/actions/ccache-clear
+        with:
+          key: win-sm61-release-${{ github.ref_name }}
