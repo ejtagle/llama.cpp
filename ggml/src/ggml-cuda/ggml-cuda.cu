@@ -289,6 +289,8 @@ static ggml_cuda_device_info ggml_cuda_init() {
     // CPU usage for fully offloaded inference at the cost of a small increase
     // in synchronization latency. Must be set before any CUDA context is
     // created on the device.
+    // Not on HIP: the HIP vendor header has no cudaSetDeviceFlags mapping.
+#ifndef GGML_USE_HIP
     const char * blocking_sync_env = getenv("GGML_CUDA_BLOCKING_SYNC");
     if (blocking_sync_env != nullptr && std::atoi(blocking_sync_env) != 0) {
         cudaError_t flags_err = cudaSetDeviceFlags(cudaDeviceScheduleBlockingSync);
@@ -299,6 +301,7 @@ static ggml_cuda_device_info ggml_cuda_init() {
             GGML_LOG_INFO("%s: using cudaDeviceScheduleBlockingSync\n", __func__);
         }
     }
+#endif // !GGML_USE_HIP
 
     cudaError_t err = cudaGetDeviceCount(&info.physical_device_count);
     if (err != cudaSuccess) {
