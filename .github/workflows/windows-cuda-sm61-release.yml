@@ -115,6 +115,12 @@ jobs:
           if (-not $crtDir -or -not $ompDir) { throw "The x64 MSVC CRT/OpenMP redistributables were not found" }
           Copy-Item -Path (Join-Path $crtDir.FullName '*.dll') $dst -Force
           Copy-Item -Path (Join-Path $ompDir.FullName '*.dll') $dst -Force
+          # llama-common and the server/CLI import these OpenSSL modules.
+          $opensslBin = Join-Path $env:ProgramFiles 'OpenSSL\bin'
+          $opensslDlls = Get-ChildItem $opensslBin -File -ErrorAction SilentlyContinue |
+            Where-Object { $_.Name -match '^(libssl|libcrypto)-.*\.dll$' }
+          if (-not $opensslDlls) { throw "The OpenSSL runtime DLLs were not found in $opensslBin" }
+          Copy-Item -Path $opensslDlls.FullName $dst -Force
           # CUDA runtime: the user needs cudart+cublas next to the exe (or a
           # system driver install); pack them like upstream's cudart zip.
           foreach ($src in @("${{ env.CUDA_PATH }}\bin", "${{ env.CUDA_PATH }}\lib", "${{ env.CUDA_PATH }}\bin\x64")) {
@@ -160,6 +166,7 @@ jobs:
             - `ggml.dll`, `ggml-base.dll`, `ggml-cpu.dll`, `ggml-cuda.dll`
             - CUDA 12.4 runtime DLLs (cudart, cublas, cublasLt)
             - Microsoft Visual C++ runtime and OpenMP DLLs for a clean Windows install
+            - OpenSSL 3 runtime DLLs used by the CLI, server and client networking
             - `P40_PATCH_STACK.md` and the project `licenses` directory
 
             Extract the whole ZIP into one directory and run the EXEs from there. The web UI assets are embedded in `llama-server-impl.dll`; no external UI files are needed.
