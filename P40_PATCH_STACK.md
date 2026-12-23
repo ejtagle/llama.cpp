@@ -1,9 +1,11 @@
 # P40-optimized patch stack (branch `p40-optimized`)
 
-This branch is upstream `ggml-org/llama.cpp` (base `edd2b708`, master snapshot
-`3f463db4` + one OpenCL fix) with the Pascal sm_61 optimization stack from the
-P40 llama.cpp optimization report applied via cherry-pick. All original commit
-authors are preserved.
+This branch is upstream `ggml-org/llama.cpp` master `5c9cd370` (merged
+2026-12-23, fast-forward of the earlier `edd2b708` base) with the Pascal
+sm_61 optimization stack from the P40 llama.cpp optimization report applied
+via cherry-pick, plus the sm_61 kernel stack from
+s1mply-parad0x1cal/llama-cpp-sm61-optimizations (v3, `e5e44bf`, ported from
+upstream `ee46715`). All original commit authors are preserved.
 
 ## What is included (in application order)
 
@@ -19,6 +21,9 @@ authors are preserved.
 | 12-13 | `7a7a4053`, `250b525c` (#35189, 2 functional commits) | `--moe-cache-fit` paired draft context measurement | only with `--moe-cache-fit` |
 | 14-16 | `c029bf82`..`f219e6d5` (#35316, 3 commits) | SoloSpec speculative decoding (`--spec-type solospec`) | up to ~1.6-1.7x decode (draft-acceptance dependent) |
 | 17 | pascallama port | Add J=96 row to every Pascal DP4A MMQ (type,fallback) group + re-enable 6 `#pragma unroll` | EXPERIMENTAL: fork measured wins on P40+P6000 duo; A/B locally |
+| 18 | `1e0acd223` (sm61opt #1) | Native dp4a GQA FlashAttention (B=1..8, D=128/256, Q8_0/Q4_0/Q4_1 KV) + sparse QSA mask compaction extended to ncols1 {1,2,4,8} | +11-13% pp/tg at d=16K; +38% on B=2 verification batches (speculative decoding); 4.19-22.7x on sparse QSA |
+| 19 | `eaa123083` (sm61opt #2) | lop3.b32 unpackers (lop3-sm61.cuh), dense ncols=1 MUL_MAT fusion gate for sm_61 (MUL_MAT_ID stays unfused), dp4a mul_mat_q_few for few-column MMVQ | +4.9% tg128 Q4_K; removes MoE MMVQ fusion spills |
+| 20 | `d7246e040` (sm61opt #3) | lop3 unpackers + by-1 register prefetch in MMQ load tiles (Q3_K scales, IQ3_S grid, IQ2_XS signs) | preserves MMVQ register counts; part of the +12% pp=1 gain |
 
 The pascallama port is additive rather than a blanket flatten (the modern CASE
 matcher is an exact key on J and the host loop probes J=8..128): upstream's
@@ -39,13 +44,26 @@ Build: `cmake -B build -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=61 -DGGML_CUDA_
 
 ## Verification status
 
-- Every commit above applied cleanly (cherry-pick, no conflicts) onto `edd2b708`.
+- Every commit above applied cleanly (cherry-pick) onto `edd2b708`; the
+  2026-12-23 upstream merge to `5c9cd370` resolved 7 conflicts (kept the
+  Pascal stack, adopted upstream API changes); the sm61opt v3 series was
+  ported with `git am -3` with hand-merged rejects in `fattn.cu`,
+  `mmq-few.cu`, `vecdotq.cuh`, `mmq-load-tiles.cuh`/`quantize-unpack.cuh`,
+  and `fusion.cu`.
 - NOT compiled and NOT benchmarked in this environment (no CUDA toolchain here):
   verify with `cmake --build` and `llama-bench` on the target machine, and A/B
   the J=96 table rows against upstream values before keeping them.
+- sm61opt stack provenance: s1mply-parad0x1cal/llama-cpp-sm61-optimizations
+  reports 22,409/22,409 test-backend-ops passes on CUDA0, 0 new register
+  spills across 8,304 kernels, bit-exact WikiText-2 PPL, Mean KLD <= 1e-6 on
+  f16 and q8_0 KV — measured on GTX 1070 (sm_61) against upstream `ee46715`.
+  Their v2->v3 rectification notes: v2 had Q3_K register-occupancy drops and
+  IQ2_XS/Q3_K MUL_MAT_ID fusion spills; v3 fixes both (keep v3, not v2).
 - Regression guards: run `test-backend-ops` after building; all PRs in the stack
   were zero-precision-loss (bit-identical) per their PR pages, except KV-cache
-  quantization which is deliberately excluded.
+  quantization which is deliberately excluded. The sm61opt FA kernel does
+  reorder FP32 reductions: greedy outputs can diverge (PPL unchanged) — same
+  caveat as upstream flash-attention kernels.
 - The GitHub workflow `.github/workflows/windows-cuda-sm61-release.yml` builds
   `llama-server` / `llama-cli` / `llama-bench` for Windows x64 CUDA 12.4 sm_61
   on every push and publishes them as a rolling release
