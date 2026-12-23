@@ -117,10 +117,11 @@ jobs:
           Copy-Item -Path (Join-Path $ompDir.FullName '*.dll') $dst -Force
           # CUDA runtime: the user needs cudart+cublas next to the exe (or a
           # system driver install); pack them like upstream's cudart zip.
-          robocopy "${{ env.CUDA_PATH }}\bin" $dst cudart64_*.dll cublas64_*.dll cublasLt64_*.dll
-          robocopy "${{ env.CUDA_PATH }}\lib" $dst cudart64_*.dll cublas64_*.dll cublasLt64_*.dll
-          robocopy "${{ env.CUDA_PATH }}\bin\x64" $dst cudart64_*.dll cublas64_*.dll cublasLt64_*.dll
-          if ($LASTEXITCODE -ge 8) { throw "CUDA runtime copy failed ($LASTEXITCODE)" }
+          foreach ($src in @("${{ env.CUDA_PATH }}\bin", "${{ env.CUDA_PATH }}\lib", "${{ env.CUDA_PATH }}\bin\x64")) {
+            if (-not (Test-Path $src)) { continue }
+            robocopy $src $dst cudart64_*.dll cublas64_*.dll cublasLt64_*.dll
+            if ($LASTEXITCODE -ge 8) { throw "CUDA runtime copy failed from $src ($LASTEXITCODE)" }
+          }
           $global:LASTEXITCODE = 0  # robocopy exit codes 0-7 are success
 
           $expected = Get-ChildItem .\build\bin\Release -File |
