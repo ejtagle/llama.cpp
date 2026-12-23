@@ -265,9 +265,13 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
 
     constexpr int sz = sizeof(block_q8_1_mmq) / sizeof(int);
     constexpr int nthreads_y = nwarps * warp_size;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 610
+    // sm_61 by-1 register prefetch: the declarations are only referenced in the
+    // __CUDA_ARCH__ == 610 branch below; keep -Werror all-warnings clean elsewhere.
     constexpr int y1_regs_n  = (J * MMQ_TILE_Y_K + nthreads_y - 1) / nthreads_y;
     constexpr bool use_y1_prefetch =
         !fallback && J >= 24 && type != GGML_TYPE_Q2_K && type != GGML_TYPE_IQ4_XS;
+#endif
 
     for (int kb0 = kb0_start; kb0 < kb0_stop; kb0 += blocks_per_iter) {
         load_tiles(x, x_gate, tile_x, offset_x + kb0, tile_x_i_max, stride_row_x);
