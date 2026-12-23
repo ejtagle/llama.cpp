@@ -94,6 +94,27 @@ jobs:
           Copy-Item -Path .\build\bin\Release\*.dll $dst -Force
           Copy-Item -Path .\licenses $dst -Recurse -Force
           Copy-Item -Path .\P40_PATCH_STACK.md $dst -Force
+          # The build uses the DLL C runtime and OpenMP. Ship the matching
+          # x64 redistributables app-locally so a clean Windows install works.
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vsRoot = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $vsRoot) { throw "Visual Studio with the x64 C++ tools was not found" }
+          $redistRoot = Join-Path $vsRoot 'VC\Redist\MSVC'
+          $crtDir = Get-ChildItem $redistRoot -Directory |
+            Where-Object { $_.Name -match '^\d' } |
+            Sort-Object Name -Descending |
+            ForEach-Object { Get-ChildItem (Join-Path $_.FullName 'x64') -Directory } |
+            Where-Object { $_.Name -match '^Microsoft\.VC.*\.CRT$' } |
+            Select-Object -First 1
+          $ompDir = Get-ChildItem $redistRoot -Directory |
+            Where-Object { $_.Name -match '^\d' } |
+            Sort-Object Name -Descending |
+            ForEach-Object { Get-ChildItem (Join-Path $_.FullName 'x64') -Directory } |
+            Where-Object { $_.Name -match '^Microsoft\.VC.*\.OpenMP$' } |
+            Select-Object -First 1
+          if (-not $crtDir -or -not $ompDir) { throw "The x64 MSVC CRT/OpenMP redistributables were not found" }
+          Copy-Item -Path (Join-Path $crtDir.FullName '*.dll') $dst -Force
+          Copy-Item -Path (Join-Path $ompDir.FullName '*.dll') $dst -Force
           # CUDA runtime: the user needs cudart+cublas next to the exe (or a
           # system driver install); pack them like upstream's cudart zip.
           robocopy "${{ env.CUDA_PATH }}\bin" $dst cudart64_*.dll cublas64_*.dll cublasLt64_*.dll
@@ -137,6 +158,7 @@ jobs:
             - `llama-server.exe`, `llama-cli.exe`, `llama-bench.exe` and their `*-impl.dll`, `llama-common.dll`, `llama.dll`, `mtmd.dll` companions
             - `ggml.dll`, `ggml-base.dll`, `ggml-cpu.dll`, `ggml-cuda.dll`
             - CUDA 12.4 runtime DLLs (cudart, cublas, cublasLt)
+            - Microsoft Visual C++ runtime and OpenMP DLLs for a clean Windows install
             - `P40_PATCH_STACK.md` and the project `licenses` directory
 
             Extract the whole ZIP into one directory and run the EXEs from there. The web UI assets are embedded in `llama-server-impl.dll`; no external UI files are needed.
