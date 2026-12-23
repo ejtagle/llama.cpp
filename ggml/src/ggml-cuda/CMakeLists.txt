@@ -112,6 +112,14 @@ if (CUDAToolkit_FOUND)
     endif()
     message(STATUS "Using CMAKE_CUDA_ARCHITECTURES=${CMAKE_CUDA_ARCHITECTURES} CMAKE_CUDA_ARCHITECTURES_NATIVE=${CMAKE_CUDA_ARCHITECTURES_NATIVE}")
 
+    set(GGML_CUDA_HAS_SM52 OFF)
+    foreach (ARCH IN LISTS CMAKE_CUDA_ARCHITECTURES)
+        if (ARCH STREQUAL "all" OR ARCH MATCHES "^52(-real|-virtual)?$")
+            set(GGML_CUDA_HAS_SM52 ON)
+        endif()
+    endforeach()
+    message(STATUS "ggml: Maxwell no-DP4A MMV kernels compiled: ${GGML_CUDA_HAS_SM52}")
+
     file(GLOB   GGML_HEADERS_CUDA "*.cuh")
     list(APPEND GGML_HEADERS_CUDA "../../include/ggml-cuda.h")
 
@@ -145,6 +153,10 @@ if (CUDAToolkit_FOUND)
 
     if (GGML_CUDA_MAXWELL_Q4_0_MMVQ)
         add_compile_definitions(GGML_CUDA_MAXWELL_Q4_0_MMVQ)
+    endif()
+
+    if (GGML_CUDA_HAS_SM52)
+        add_compile_definitions(GGML_CUDA_MAXWELL_NODP4A)
     endif()
 
     if (GGML_CUDA_FORCE_CUBLAS)
