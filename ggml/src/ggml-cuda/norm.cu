@@ -399,7 +399,6 @@ static __global__ void __launch_bounds__(1024, 1) rms_norm_2x_f32(
     const float scale2 = rsqrtf(tmp2 / ncols + eps2);
 
     const float4 * m24 = (const float4 *) mul2;
-    float4 *       d24 = (float4 *) (dst2 + (int64_t) row*ncols);
 
 #pragma unroll
     for (int k = 0; k < vpt; k++) {
