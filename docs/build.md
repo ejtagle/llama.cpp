@@ -323,6 +323,16 @@ For dense NVFP4 layers with batches of up to 24 tokens on Blackwell GPUs with co
 
 Set `GGML_CUDA_MAXWELL_NODP4A=1` to enable the experimental K-quant matrix-vector kernel for Maxwell (`sm_52`). It is off by default. The binary must include the `52` architecture in `CMAKE_CUDA_ARCHITECTURES`, for example `-DCMAKE_CUDA_ARCHITECTURES="52;61"`, and run on a device with compute capability 5.2. The kernel handles `Q4_K`, `Q5_K` and `Q6_K` weights with 1 to 4 columns and K a multiple of 256. Other types, shapes, fused calls and devices fall back to the standard MMVQ kernel.
 
+`GGML_CUDA_MAXWELL_NODP4A` is parsed once on first use and enables the path for values of exactly `1`.
+
+#### GGML_CUDA_PASCAL_INT8_KQ
+
+Set `GGML_CUDA_PASCAL_INT8_KQ=1` (or `true`) to enable the experimental int8 K.Q path in the FlashAttention tile kernel for Pascal GP10x (`sm_61`). It is off by default. This path quantizes K and Q inside attention and can change output logits, so enable it only when that accuracy tradeoff is acceptable. It requires F16 K, NVIDIA compute capability 6.1 and an eligible dense shape. Other combinations keep the FP32 K.Q path. The switch is parsed once on first use and takes effect only on the next process start.
+
+#### GGML_CUDA_MAXWELL_Q4_0_MMVQ
+
+The experimental sm_52 Q4_0 MMVQ implementation is not built by default. Configure with `-DGGML_CUDA_MAXWELL_Q4_0_MMVQ=ON` to compile it and include `52` in `CMAKE_CUDA_ARCHITECTURES`. It applies only to Q4_0, non-fused, non-grouped calls on compute capability 5.2 and falls back to the standard MMVQ path otherwise. This path is not included in the default Windows release until it has a 980 Ti benchmark.
+
 ### Unified Memory
 
 The environment variable `GGML_CUDA_ENABLE_UNIFIED_MEMORY=1` can be used to enable unified memory in Linux. This allows swapping to system RAM instead of crashing when the GPU VRAM is exhausted. In Windows this setting is available in the NVIDIA control panel as `System Memory Fallback`.

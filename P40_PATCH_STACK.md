@@ -57,6 +57,16 @@ Other Maxwell forks examined and deliberately not taken:
   (`GGML_CUDA_OCCAMY_*` flags), not general sm_52 work.
 - nuke1984/llama.cpp-maxwell: proof-of-work fork, llama.cpp v0.6.0, inactive.
 
+## Additions from the 2026-12-23 optimization review
+
+- `#34944` (`7a37508cd`): compute GLU in place. This reduces the CUDA compute buffer on supported dense graphs without changing outputs. It is enabled by default for both architectures.
+- `#33363` (`7cae43560`): invalidate cached CUDA graphs when buffers are freed. This is a correctness hardening fix, enabled for both architectures.
+- `#34201` (`134aaf176`, runtime selection `e46565d8b`): sm_61 int8 K.Q FlashAttention. Off by default. Set `GGML_CUDA_PASCAL_INT8_KQ=1` or `true` to opt in. The switch is cached on first use. Only F16 K on compute capability 6.1 with eligible shapes takes the path. It quantizes attention inputs and changes precision; do not enable it when lossless f16 attention is required.
+- sacroferno MMV no-DP4A port (`af80b70d3`): a separate Q4_K/Q5_K/Q6_K matrix-vector kernel, compiled only for sm_52 and selected only on compute capability 5.2 when `GGML_CUDA_MAXWELL_NODP4A=1`. Default off. It uses FP32 activations and adds no persistent VRAM allocation. P40 compiles no part of this kernel. The source has not run on a GTX 980 Ti yet.
+- `#34325` draft port (`29ec3b6ef`): experimental sm_52 Q4_0 MMVQ for 1 to 8 columns. It is excluded from default builds. Configure with `-DGGML_CUDA_MAXWELL_Q4_0_MMVQ=ON` only for 980 Ti testing. It has no measured 980 Ti result.
+
+The generic sync-tracking PR `#29796` was not merged into this stack because it conflicts with the fork's scheduler and has not run on Pascal or Maxwell.
+
 ## Suggested launch flags (single P40, 24 GB)
 
 ```
@@ -81,20 +91,19 @@ P40 and a Maxwell card (GTX 9-series / Tesla M40) unchanged.
   ported with `git am -3` with hand-merged rejects in `fattn.cu`,
   `mmq-few.cu`, `vecdotq.cuh`, `mmq-load-tiles.cuh`/`quantize-unpack.cuh`,
   and `fusion.cu`.
-- NOT compiled and NOT benchmarked in this environment (no CUDA toolchain here):
-  verify with `cmake --build` and `llama-bench` on the target machine, and A/B
-  the J=96 table rows against upstream values before keeping them.
+- The current stack compiles through the dual-architecture Windows CUDA 12.4
+  CI workflow. Run `llama-bench` and `test-backend-ops` on the target cards. A/B
+  the J=96 table rows and the optional sm_52 paths before enabling them as defaults.
 - sm61opt stack provenance: s1mply-parad0x1cal/llama-cpp-sm61-optimizations
   reports 22,409/22,409 test-backend-ops passes on CUDA0, 0 new register
   spills across 8,304 kernels, bit-exact WikiText-2 PPL, Mean KLD <= 1e-6 on
   f16 and q8_0 KV — measured on GTX 1070 (sm_61) against upstream `ee46715`.
   Their v2->v3 rectification notes: v2 had Q3_K register-occupancy drops and
   IQ2_XS/Q3_K MUL_MAT_ID fusion spills; v3 fixes both (keep v3, not v2).
-- Regression guards: run `test-backend-ops` after building; all PRs in the stack
-  were zero-precision-loss (bit-identical) per their PR pages, except KV-cache
-  quantization which is deliberately excluded. The sm61opt FA kernel does
-  reorder FP32 reductions: greedy outputs can diverge (PPL unchanged) — same
-  caveat as upstream flash-attention kernels.
+- Regression guards: run `test-backend-ops` after building. Keep the optional
+  int8 K.Q path off when lossless f16 attention is required; it trades precision
+  for speed. The sm61opt FA kernel also reorders FP32 reductions: greedy outputs
+  can diverge with unchanged PPL, as with upstream flash-attention kernels.
 - The GitHub workflow `.github/workflows/windows-cuda-sm61-release.yml` builds
   `llama-server` / `llama-cli` / `llama-bench` for Windows x64 CUDA 12.4 as a
   dual-target fatbinary (sm_61 + sm_52) on every push and publishes them as a
