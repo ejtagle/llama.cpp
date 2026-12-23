@@ -1336,6 +1336,7 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
 
             const int signs1 = __vcmpne4(signs & 0x80402010, 0);
             const int grid_h = __vsub4(grid_pos.y ^ signs1, signs1);
+#endif
 
             x_qs[i*sram_stride + 8*kqsx + (2*l + 0)] = grid_l;
             x_qs[i*sram_stride + 8*kqsx + (2*l + 1)] = grid_h;
