@@ -8,7 +8,7 @@
 
 // INT8 K.Q for sm_61: DP4A is fast there, FP16 math is not.
 // K is staged as int8 with one scale per 32 elements, Q is quantised once per block.
-#if !defined(FAST_FP16_AVAILABLE) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= GGML_CUDA_CC_DP4A
+#if defined(GGML_CUDA_PASCAL_INT8_KQ) && !defined(FAST_FP16_AVAILABLE) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= GGML_CUDA_CC_DP4A
 #define FATTN_TILE_KQ_INT8
 #endif
 
