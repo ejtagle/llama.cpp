@@ -1,6 +1,26 @@
 #include "common-context.cuh"
 #include "fattn-tile.cuh"
 
+#include <cctype>
+#include <cstdlib>
+#include <string>
+
+// Parsed once from GGML_CUDA_PASCAL_INT8_KQ: "1" or "true" (case-insensitive), default off.
+bool ggml_cuda_flash_attn_ext_tile_int8_kq_enabled() {
+    static const bool enabled = []() {
+        const char * env = std::getenv("GGML_CUDA_PASCAL_INT8_KQ");
+        if (env == nullptr) {
+            return false;
+        }
+        std::string value = env;
+        for (char & c : value) {
+            c = (char) std::tolower((unsigned char) c);
+        }
+        return value == "1" || value == "true";
+    }();
+    return enabled;
+}
+
 template <ggml_type type_K, ggml_type type_V>
 static void ggml_cuda_flash_attn_ext_tile_switch_head_size(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * K = dst->src[1];

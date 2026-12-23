@@ -147,10 +147,6 @@ if (CUDAToolkit_FOUND)
         add_compile_definitions(GGML_CUDA_FORCE_MMQ)
     endif()
 
-    if (GGML_CUDA_PASCAL_INT8_KQ)
-        add_compile_definitions(GGML_CUDA_PASCAL_INT8_KQ)
-    endif()
-
     if (GGML_CUDA_MAXWELL_Q4_0_MMVQ)
         add_compile_definitions(GGML_CUDA_MAXWELL_Q4_0_MMVQ)
     endif()
