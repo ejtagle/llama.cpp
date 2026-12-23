@@ -6,6 +6,8 @@
 #include "common-math.cuh"
 #include "fattn-common.cuh"
 
+bool ggml_cuda_flash_attn_ext_tile_int8_kq_enabled();
+
 // INT8 K.Q for sm_61: DP4A is fast there, FP16 math is not.
 // K is staged as int8 with one scale per 32 elements, Q is quantised once per block.
 #if !defined(FAST_FP16_AVAILABLE) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= GGML_CUDA_CC_DP4A
