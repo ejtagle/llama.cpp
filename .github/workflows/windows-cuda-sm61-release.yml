@@ -87,17 +87,32 @@ jobs:
         id: pack_artifacts
         run: |
           $dst = '.\dist\'
-          mkdir $dst
-          copy .\build\bin\Release\llama-server.exe $dst
-          copy .\build\bin\Release\llama-cli.exe $dst
-          copy .\build\bin\Release\llama-bench.exe $dst
+          New-Item -ItemType Directory -Force -Path $dst | Out-Null
+          # The launchers import fork-built llama/ggml/mtmd DLLs in addition to
+          # the CUDA runtime. Copy every runtime module the build produced.
+          Copy-Item -Path .\build\bin\Release\*.exe $dst -Force
+          Copy-Item -Path .\build\bin\Release\*.dll $dst -Force
+          Copy-Item -Path .\licenses $dst -Recurse -Force
+          Copy-Item -Path .\P40_PATCH_STACK.md $dst -Force
           # CUDA runtime: the user needs cudart+cublas next to the exe (or a
-          # system driver install); pack them like upstream's cudart zip
+          # system driver install); pack them like upstream's cudart zip.
           robocopy "${{ env.CUDA_PATH }}\bin" $dst cudart64_*.dll cublas64_*.dll cublasLt64_*.dll
           robocopy "${{ env.CUDA_PATH }}\lib" $dst cudart64_*.dll cublas64_*.dll cublasLt64_*.dll
           robocopy "${{ env.CUDA_PATH }}\bin\x64" $dst cudart64_*.dll cublas64_*.dll cublasLt64_*.dll
-          if ($LASTEXITCODE -le 7) { $global:LASTEXITCODE = 0 }  # robocopy exit codes 0-7 are success
+          if ($LASTEXITCODE -ge 8) { throw "CUDA runtime copy failed ($LASTEXITCODE)" }
+          $global:LASTEXITCODE = 0  # robocopy exit codes 0-7 are success
+
+          $expected = Get-ChildItem .\build\bin\Release -File |
+            Where-Object { $_.Extension -in '.exe', '.dll' } |
+            Select-Object -ExpandProperty Name
+          $missing = $expected | Where-Object { -not (Test-Path (Join-Path $dst $_)) }
+          if ($missing) { throw "Release bundle is missing: $($missing -join ', ')" }
+
+          if (Test-Path llama-bin-win-cuda-12.4-sm61-sm52-x64.zip) {
+            Remove-Item llama-bin-win-cuda-12.4-sm61-sm52-x64.zip -Force
+          }
           7z a llama-bin-win-cuda-12.4-sm61-sm52-x64.zip "$dst\*"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Upload artifact
         uses: actions/upload-artifact@v7
@@ -119,8 +134,12 @@ jobs:
             Built with CUDA 12.4, `CMAKE_CUDA_ARCHITECTURES="52;61"` - a single fatbinary with embedded SASS for both Pascal (GTX 10-series / Tesla P40) and Maxwell (GTX 9-series / Tesla M40), MMQ forced, CUDA graphs enabled.
 
             ## Contents
-            - `llama-server.exe`, `llama-cli.exe`, `llama-bench.exe`
-            - CUDA 12.4 runtime DLLs (cudart, cublas, cublasLt) - extract next to the exes
+            - `llama-server.exe`, `llama-cli.exe`, `llama-bench.exe` and their `*-impl.dll`, `llama-common.dll`, `llama.dll`, `mtmd.dll` companions
+            - `ggml.dll`, `ggml-base.dll`, `ggml-cpu.dll`, `ggml-cuda.dll`
+            - CUDA 12.4 runtime DLLs (cudart, cublas, cublasLt)
+            - `P40_PATCH_STACK.md` and the project `licenses` directory
+
+            Extract the whole ZIP into one directory and run the EXEs from there. The web UI assets are embedded in `llama-server-impl.dll`; no external UI files are needed.
 
             ## Notes
             - One binary, both cards: the same exe runs the P40 patches (DP4A MMQ, int8 flash attention, lop3 unpackers) on compute 6.1, and upstream's stock Maxwell paths on compute 5.2 (cuBLAS GEMM; CUDA graphs auto-disabled below 6.1). No special build needed per card.
