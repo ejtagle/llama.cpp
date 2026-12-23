@@ -40,7 +40,12 @@ llama-server --model model.gguf -ngl 99 -c 8192 --flash-attn
 # Muse-Glimmer with SoloSpec: add --spec-type solospec --spec-draft-model solospec.gguf
 ```
 
-Build: `cmake -B build -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=61 -DGGML_CUDA_FORCE_MMQ=ON -DGGML_CUDA_GRAPHS=ON`
+Build: `cmake -B build -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES="52;61" -DGGML_CUDA_FORCE_MMQ=ON -DGGML_CUDA_GRAPHS=ON`
+
+The fatbinary carries both targets: all Pascal patches are cc>=610-gated
+(`__dp4a` falls back to byte emulation, lop3 helpers to `>= 500`) and the
+runtime dispatch picks cuBLAS GEMM on sm_52, so the same binary serves a
+P40 and a Maxwell card (GTX 9-series / Tesla M40) unchanged.
 
 ## Verification status
 
@@ -65,9 +70,9 @@ Build: `cmake -B build -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=61 -DGGML_CUDA_
   reorder FP32 reductions: greedy outputs can diverge (PPL unchanged) — same
   caveat as upstream flash-attention kernels.
 - The GitHub workflow `.github/workflows/windows-cuda-sm61-release.yml` builds
-  `llama-server` / `llama-cli` / `llama-bench` for Windows x64 CUDA 12.4 sm_61
-  on every push and publishes them as a rolling release
-  (`windows-cuda-sm61-latest`).
+  `llama-server` / `llama-cli` / `llama-bench` for Windows x64 CUDA 12.4 as a
+  dual-target fatbinary (sm_61 + sm_52) on every push and publishes them as a
+  rolling release (`windows-cuda-sm61-latest`).
 
 ## Combined expectation vs unpatched upstream (single P40)
 

@@ -1,8 +1,16 @@
-name: Windows CUDA sm_61 release
+name: Windows CUDA sm_61+sm_52 release
 
 # P40-optimized fork: build llama-server / llama-cli / llama-bench for Windows
-# x64 with CUDA 12.4 targeting sm_61 (Pascal: GTX 10-series, Tesla P40/P100),
-# and publish them as a GitHub release on every push to this branch.
+# x64 with CUDA 12.4 embedding a fatbinary for both sm_61 (Pascal: GTX
+# 10-series / Tesla P40) and sm_52 (Maxwell: GTX 9-series / Tesla M40), and
+# publish them as a GitHub release on every push to this branch.
+#
+# One binary, two embedded targets: the P40 patches (DP4A MMQ, int8 flash
+# attention, lop3 unpackers) are all cc>=610-gated and activate only on
+# sm_61; on sm_52 the runtime dispatches upstream's stock Maxwell paths
+# (cuBLAS GEMM, no int8 FA, CUDA graphs auto-disabled), so a single exe
+# serves both cards. sm_52 SASS also carries compute_52 PTX, which a P100
+# (sm_60) can JIT.
 #
 # Uses only this repo's own conventions (windows-setup-cuda action, vcvarsall,
 # Ninja, ccache) - no external dependencies beyond GitHub-hosted runners.
@@ -30,7 +38,7 @@ env:
 
 jobs:
   windows-cuda-sm61:
-    name: windows-cuda-sm61 (12.4, x64)
+    name: windows-cuda-sm61+sm52 (12.4, x64)
     runs-on: windows-2022
 
     steps:
@@ -52,7 +60,7 @@ jobs:
       - name: ccache
         uses: ggml-org/ccache-action@v1.2.28
         with:
-          key: win-sm61-release-${{ github.ref_name }}
+          key: win-sm61-sm52-release-${{ github.ref_name }}
           evict-old-files: 1d
           max-size: "2G"
 
@@ -63,7 +71,7 @@ jobs:
           call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvarsall.bat" x64
           cmake -S . -B build -G "Ninja Multi-Config" ^
             -DGGML_CUDA=ON ^
-            -DCMAKE_CUDA_ARCHITECTURES=61 ^
+            -DCMAKE_CUDA_ARCHITECTURES="52;61" ^
             -DGGML_CUDA_FORCE_MMQ=ON ^
             -DGGML_CUDA_GRAPHS=ON ^
             -DGGML_CUDA_CCCL_VERSION=v3.4.3 ^
@@ -89,18 +97,18 @@ jobs:
           robocopy "${{ env.CUDA_PATH }}\lib" $dst cudart64_*.dll cublas64_*.dll cublasLt64_*.dll
           robocopy "${{ env.CUDA_PATH }}\bin\x64" $dst cudart64_*.dll cublas64_*.dll cublasLt64_*.dll
           if ($LASTEXITCODE -le 7) { $global:LASTEXITCODE = 0 }  # robocopy exit codes 0-7 are success
-          7z a llama-bin-win-cuda-12.4-sm61-x64.zip "$dst\*"
+          7z a llama-bin-win-cuda-12.4-sm61-sm52-x64.zip "$dst\*"
 
       - name: Upload artifact
         uses: actions/upload-artifact@v7
         with:
-          path: llama-bin-win-cuda-12.4-sm61-x64.zip
+          path: llama-bin-win-cuda-12.4-sm61-sm52-x64.zip
           archive: false
 
       - name: Create/update release and upload
         uses: softprops/action-gh-release@v2
         with:
-          name: Windows CUDA sm_61 build (${{ github.ref_name }} ${{ github.sha }})
+          name: Windows CUDA sm_61+sm_52 build (${{ github.ref_name }} ${{ github.sha }})
           tag_name: windows-cuda-sm61-latest
           body: |
             Automatic build of the P40-optimized llama.cpp branch.
@@ -108,19 +116,20 @@ jobs:
             **Branch**: ${{ github.ref_name }}
             **Commit**: ${{ github.sha }}
 
-            Built with CUDA 12.4, `CMAKE_CUDA_ARCHITECTURES=61` (Pascal GTX 10-series / Tesla P40), MMQ forced, CUDA graphs enabled.
+            Built with CUDA 12.4, `CMAKE_CUDA_ARCHITECTURES="52;61"` - a single fatbinary with embedded SASS for both Pascal (GTX 10-series / Tesla P40) and Maxwell (GTX 9-series / Tesla M40), MMQ forced, CUDA graphs enabled.
 
             ## Contents
             - `llama-server.exe`, `llama-cli.exe`, `llama-bench.exe`
             - CUDA 12.4 runtime DLLs (cudart, cublas, cublasLt) - extract next to the exes
 
             ## Notes
-            - Target GPU: compute 6.1 (sm_61). Pascal only: GTX 10-series (except P100/GP100, which is sm_60) and Tesla P40. Runs with the bundled DLLs and a normal NVIDIA driver.
+            - One binary, both cards: the same exe runs the P40 patches (DP4A MMQ, int8 flash attention, lop3 unpackers) on compute 6.1, and upstream's stock Maxwell paths on compute 5.2 (cuBLAS GEMM; CUDA graphs auto-disabled below 6.1). No special build needed per card.
+            - Target GPUs: compute 6.1 (GTX 10-series except P100, Tesla P40) and compute 5.2 (GTX 9-series, Tesla M40). The sm_52 image also carries compute_52 PTX that a P100 (compute 6.0, no DP4A) can JIT.
             - The binary embeds this fork's Pascal patch stack; see `P40_PATCH_STACK.md` in the repo for what is included and how to A/B it.
 
             > [!NOTE]
             > This tag is a rolling "latest" pointer; the asset is always the newest build. Pin a specific commit by downloading from the matching workflow run's artifact instead.
-          files: llama-bin-win-cuda-12.4-sm61-x64.zip
+          files: llama-bin-win-cuda-12.4-sm61-sm52-x64.zip
           generate_release_notes: false
         env:
           GITHUB_TOKEN: ${{ github.token }}
@@ -128,4 +137,4 @@ jobs:
       - name: ccache-clear
         uses: ./.github/actions/ccache-clear
         with:
-          key: win-sm61-release-${{ github.ref_name }}
+          key: win-sm61-sm52-release-${{ github.ref_name }}
