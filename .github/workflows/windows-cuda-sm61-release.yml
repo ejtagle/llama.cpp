@@ -19,6 +19,7 @@ on:
 
 permissions:
   contents: write # required to create the release
+  actions: write # required by the ccache-clear step to delete GH Actions caches
 
 concurrency:
   group: windows-cuda-sm61-release
