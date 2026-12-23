@@ -582,6 +582,7 @@ static __device__ __forceinline__ void flash_attn_tile_iter_KQ(
         flash_attn_load_tile<warp_size, nwarps, nbatch_fa, nbatch_K, stride_tile_K, false, oob_check, use_sparse, bias_indexed || use_sparse, false, T_K, T_vec_dot>
             (K_h2 + k_KQ_0/K_ne, KV_tmp, nbatch_K/2, stride_K2, k_VKQ_0, k_VKQ_sup, rows, k_KQ_0 % K_ne);
     }
+    }
     __syncthreads();
 
     if constexpr (use_int8_kq_path) {
