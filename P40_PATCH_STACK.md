@@ -1,11 +1,14 @@
 # P40-optimized patch stack (branch `p40-optimized`)
 
-This branch is upstream `ggml-org/llama.cpp` master `5c9cd370` (merged
-2026-12-23, fast-forward of the earlier `edd2b708` base) with the Pascal
+This branch is upstream `ggml-org/llama.cpp` master `1d113fe07` (merged
+2026-12-24; includes `5c9cd370` .. `d3b8b1d7a` and `1d113fe07`) with the Pascal
 sm_61 optimization stack from the P40 llama.cpp optimization report applied
 via cherry-pick, plus the sm_61 kernel stack from
 s1mply-parad0x1cal/llama-cpp-sm61-optimizations (v3, `e5e44bf`, ported from
-upstream `ee46715`). All original commit authors are preserved.
+upstream `ee46715`). All original commit authors are preserved. Adds NVIDIA
+Nemotron-Labs Dory 2.0 4B support (`LLM_ARCH_DORY2`, PR #32766 including the
+rectangular gated-delta-net prerequisite PR #32765) and a P40-measured,
+Pascal-DP4A-gated MoE matvec tuning (see 2026-12-24 update).
 
 ## What is included (in application order)
 
@@ -67,13 +70,103 @@ Other Maxwell forks examined and deliberately not taken:
 
 The generic sync-tracking PR `#29796` was not merged into this stack because it conflicts with the fork's scheduler and has not run on Pascal or Maxwell.
 
+## 2026-12-24 update: upstream merge, Dory 2.0, P40 measurements
+
+### Upstream merge
+
+Merged upstream `ggml-org/llama.cpp` master through `1d113fe07`: includes
+`d3b8b1d7a` (41 commits: BF16 GDN fusions, FA instantiation trimming, GLU in
+place, cuBLAS alignment fixes, ...) and `1d113fe07` (DFlash target feature
+gather, #35642). Both merges were conflict-free. Verified with a local CUDA
+12.4 `sm_61` build on the sandbox Tesla P40.
+
+### NVIDIA Nemotron-Labs Dory 2.0 4B (PR #32766, incl. rectangular GDN #32765)
+
+- Adds `LLM_ARCH_DORY2`, the HF->GGUF converter (`conversion/dory2.py`), GGUF
+  constants/mappings and the `llama_model_dory2` model graph: looped hybrid of
+  Gated Delta Product (GDP) layers, full-attention layers and MLPs, shared
+  recurrent weights, loop conditioning and `per_loop` / `last_loop` attention
+  KV-cache modes.
+- Rectangular gated-delta-net state (`S_k = 64`, `S_v = 32`, scalar gate) on
+  CUDA; CPU and Metal rectangular support comes from the same PR. The CUDA
+  kernel keeps upstream's BF16 decode fusion/prologue support (`#34787`);
+  the rectangular kernel is used only for `S_k != S_v`.
+- Ported onto the upstream per-model memory API: `llama_model_dory2::
+  get_memory_layers()` supplies the attn/recr layer filters (and drops
+  duplicate attention-KV layers in `last_loop` mode), because
+  `create_memory()` no longer contains those arch filters upstream.
+- Tests: ported the rectangular-state cases from the monolithic
+  `tests/test-backend-ops.cpp` to the upstream-split
+  `tests/test-backend-ops/recurrent.cpp` and `fusion.cpp`.
+- Validation on the P40: `GATED_DELTA_NET` + cache-fusion **122/122** pass on
+  CUDA0 (incl. all new rectangular 64x32 F32/BF16, replay and cache-fusion
+  cases), `MUL_MAT_ID` 1761/1761 pass; real
+  `NVIDIA-Nemotron-Labs-Dory2.0-4B-Q4_K_M.gguf` (maternion quant) runs fully
+  offloaded at **pp256 365.2 t/s, tg64 27.46 t/s** (`-ngl 99 -fa on -t 8`)
+  and produces coherent text.
+- Usage: `llama-server -m Dory2.0-4B.gguf -ngl 99 -fa on`; the GGUF sets
+  `dory2.num_loops = 4`. Faster / shorter-reasoning: add
+  `--override-kv dory2.num_loops=int:2`.
+
+### Micro-win adopted from sbendhiba/llama-cpp-pascal-patches
+
+- **07-mmvq-moe-rows-sm60** (commit `9b5c5a33b`): 4 rows/block for the fused
+  MoE matvec, now **runtime-gated to `MMVQ_PARAMETERS_PASCAL_DP4A`**; all
+  other architectures keep upstream's 2. Also adds the out-of-range row
+  guard needed when `rows_per_block` does not divide `nrows_x`.
+  On the P40 with Qwen4-35B-A3B UD-IQ3_S (`-ngl 99 -ncmoe 16 -fa on`):
+  **pp4 +3.4% / pp8 +6.1%** (7 paired rounds, alternating baseline/candidate
+  `ggml-cuda.dll`, mean pp4 18.43 -> 19.06 t/s, pp8 27.67 -> 29.35 t/s;
+  candidate also had lower spread). `MUL_MAT_ID` 1761/1761 pass.
+
+### Tested on the P40 but NOT kept
+
+- **05-mmvf-f32-pascal** (pre-Turing F32 MMVF stays faster than cuBLAS SGEMM up
+  to `ne11 = 8`): the source measured +3.7-4.3% on a Tesla P100 (sm_60) with
+  speculative decode. On the P40 (sm_61), interleaved A/B (3 rounds, baseline
+  and candidate DLL alternating): Muse-Glimmer pp4 46.18 -> 46.16 t/s,
+  pp8 56.60 -> 56.52; Qwen4 pp4 17.28 -> 17.13, pp8 26.75 -> 24.66
+  (noisy, possible regression). **No gain on P40 -> not enabled there**
+  (could be revisited as a sm_60-only gate for P100 users).
+- The same sbendhiba set also has sm_60-only or generic-table-only items
+  (01, 02, 09, 12, 30, 40, 50, 51, the P60 52-89 block, 90-92) which are not
+  applicable to sm_61's PASCAL_DP4A table with DP4A present; no attempt was
+  made to port those to P40. The architecture-independent items 10, 18-20,
+  28, 31, 36 etc. remain candidates (not benchmarked on P40 in this pass).
+- **PR #30792** (native q8_0 KV in the flash-attn tile kernel): not taken;
+  quantized KV is lossy and the PR touches the custom sm_61 FA code.
+- **PR #30306** (NVIDIA Dory 1.0 support) is separate model support, not a
+  performance change; not merged into this branch. The generic CUDA F32
+  precision part was removed from that PR upstream.
+- **vLLM**: vLLM requires Turing+ (Pascal enabling PRs #4290/#4409 are closed);
+  no usable sm_61/sm_52 kernel code. Dory-related vLLM work is about loop
+  counts/KV sharing/self-speculative decoding (e.g. #63150, #63784 closed,
+  #77203, #69836) and not directly transferable without a much larger port.
+
+### Measured on the sandbox Tesla P40 (24 GB), local `sm_61` CUDA 12.4 build
+
+| model / test | result |
+|---|---:|
+| Muse-Glimmer-1.5-30B UD-Q4_K_XL, pp512 | 154.6 t/s |
+| Muse-Glimmer-1.5-30B UD-Q4_K_XL, tg128 | 17.26 t/s |
+| Qwen4-35B-A3B UD-IQ3_S, `-ncmoe 16`, pp512 | 290.5 t/s (high variance, CPU-offloaded MoE) |
+| Qwen4-35B-A3B UD-IQ3_S, `-ncmoe 16`, tg128 | 19.2 t/s (high variance) |
+| Dory2.0-4B Q4_K_M, pp256 | 365.2 t/s |
+| Dory2.0-4B Q4_K_M, tg64 | 27.46 t/s |
+
+All measured with `llama-bench -ngl 99 -fa on -t 8`; model files under
+`G:\models` (Dory 2.0 downloaded to the user model cache). Qwen4 does not fit
+24 GB at IQ3_S (27.75 GiB) and was run with 16 MoE layers on CPU, hence the
+larger run-to-run variance.
+
 ## Suggested launch flags (single P40, 24 GB)
 
 ```
 llama-server --model model.gguf -ngl 99 -c 8192 --flash-attn
               -fa --mlock --no-mmap
-# Qwen4 MoE with MTP: add --mtp 2 (or -md draft.gguf)
+# Qwen4 MoE with MTP: add --spec-type draft-mtp --spec-draft-n-max 2
 # Muse-Glimmer with SoloSpec: add --spec-type solospec --spec-draft-model solospec.gguf
+# Dory 2.0 4B: --override-kv dory2.num_loops=int:2 trades reasoning depth for speed (default 4)
 ```
 
 Build: `cmake -B build -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES="52;61" -DGGML_CUDA_FORCE_MMQ=ON -DGGML_CUDA_GRAPHS=ON`
@@ -108,6 +201,10 @@ P40 and a Maxwell card (GTX 9-series / Tesla M40) unchanged.
   `llama-server` / `llama-cli` / `llama-bench` for Windows x64 CUDA 12.4 as a
   dual-target fatbinary (sm_61 + sm_52) on every push and publishes them as a
   rolling release (`windows-cuda-sm61-latest`).
+- 2026-12-24 local verification on the sandbox Tesla P40 (CUDA 12.4, sm_61):
+  upstream merge + Dory 2.0 port build cleanly; GDN CUDA0 122/122,
+  MUL_MAT_ID CUDA0 1761/1761; Dory 2.0 Q4_K_M runs fully offloaded and
+  generates text. See "Measured on the sandbox Tesla P40" above.
 
 ## Combined expectation vs unpatched upstream (single P40)
 
