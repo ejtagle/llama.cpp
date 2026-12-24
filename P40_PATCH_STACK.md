@@ -153,6 +153,8 @@ gather, #35642). Both merges were conflict-free. Verified with a local CUDA
 | Qwen4-35B-A3B UD-IQ3_S, `-ncmoe 16`, tg128 | 19.2 t/s (high variance) |
 | Dory2.0-4B Q4_K_M, pp256 | 365.2 t/s |
 | Dory2.0-4B Q4_K_M, tg64 | 27.46 t/s |
+| Dory2.0-4B Q4_K_M, pp512 | 425.9 t/s |
+| Dory2.0-4B Q4_K_M, tg128 | 27.32 t/s |
 
 All measured with `llama-bench -ngl 99 -fa on -t 8`; model files under
 `G:\models` (Dory 2.0 downloaded to the user model cache). Qwen4 does not fit
