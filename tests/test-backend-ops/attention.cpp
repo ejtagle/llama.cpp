@@ -1266,6 +1266,21 @@ bool run_fa_vec_slice(ggml_backend_t backend, ggml_backend_t backend_cpu, const 
 void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cases) {
     std::default_random_engine rng(0);
 
+    // decode-shaped cases with a q8_0 cache, GQA and long KV: single-token attention of hybrid models
+    // (e.g. Qwen3.5: 2 KV heads of 256, 4 query heads per KV head); covers the CUDA no-dp4a decode FA path
+    for (int hs : { 128, 256 }) {
+        for (int nh : { 1, 2 }) {
+            for (int nr2 : { 4, 8 }) {
+                for (int kv : { 256, 4096, 32768 }) {
+                    for (bool mask : { true, false }) {
+                        test_cases.emplace_back(new test_flash_attn_ext(hs, hs, nh, {nr2, 1}, kv, 1, mask, false, 0, 0,
+                            GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0));
+                    }
+                }
+            }
+        }
+    }
+
     for (ggml_type type : {GGML_TYPE_F16, GGML_TYPE_F32}) {
         // blocks with extra cells and scores (k-pool)
         test_cases.emplace_back(new test_top_k_mask(type));

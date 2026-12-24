@@ -321,9 +321,21 @@ For dense NVFP4 layers with batches of up to 24 tokens on Blackwell GPUs with co
 
 #### GGML_CUDA_MAXWELL_NODP4A
 
-Set `GGML_CUDA_MAXWELL_NODP4A=1` to enable the experimental K-quant matrix-vector kernel for Maxwell (`sm_52`). It is off by default. The binary must include the `52` architecture in `CMAKE_CUDA_ARCHITECTURES`, for example `-DCMAKE_CUDA_ARCHITECTURES="52;61"`, and run on a device with compute capability 5.2. The kernel handles `Q4_K`, `Q5_K` and `Q6_K` weights with 1 to 4 columns and K a multiple of 256. Other types, shapes, fused calls and devices fall back to the standard MMVQ kernel.
+Set `GGML_CUDA_MAXWELL_NODP4A=1` to enable the experimental sacroferno no-DP4A kernels for NVIDIA GPUs with compute capability below 6.1 (Maxwell `sm_52` / Tesla M40/M60 and `sm_60` / P100). They are off by default and are selected only when the device has no native `__dp4a`: compute capability 6.1 or newer (e.g. the Tesla P40) never takes these paths. The binary should include `52` in `CMAKE_CUDA_ARCHITECTURES`, for example `-DCMAKE_CUDA_ARCHITECTURES="52;61"`.
+
+The opt-in covers three kernel families (extracted from `sacroferno/llama-cpp-nodp4a-opt`):
+
+- `mmv-nodp4a.cuh`: `Q4_K`, `Q5_K`, `Q6_K` matrix-vector products with 1-4 columns (K a multiple of 256; compiled in the `sm_52` pass).
+- `mm-nodp4a.cuh`: `Q4_K`, `Q5_K` tiled matrix-matrix products with 5-256 columns, dequantizing weight tiles in shared memory and multiplying FP32 activations with FMA instead of dequantizing the whole matrix for cuBLAS.
+- `fattn-dec-nodp4a.cuh`: decode FlashAttention over a `q8_0` K/V cache, `D = 128` or `256`, GQA ratio 4 or 8, up to 4 query columns, with `max_bias == 0`, `logit_softcap == 0`, no sinks, no indexed bias and no head-specific mask.
+
+Other types, shapes, fused calls and devices fall back to the standard kernels. With `52;61` in `CMAKE_CUDA_ARCHITECTURES` the release fatbinary contains all of them; on a P40 the runtime gate leaves them unused.
 
 `GGML_CUDA_MAXWELL_NODP4A` is parsed once on first use and enables the path for values of exactly `1`.
+
+#### GGML_CUDA_GRAPHS_PRE_VOLTA
+
+Set `GGML_CUDA_GRAPHS_PRE_VOLTA=1` to let the CUDA backend capture graphs on pre-Volta GPUs. It is off by default and is an opt-in measurement switch from the sacroferno patch series (Maxwell `sm_52` testing); compute capability 6.1 and newer already have CUDA graphs enabled in this fork. Combine with the no-DP4A opt-in on Maxwell; do not set `GGML_CUDA_GRAPH_OPT=1` there.
 
 #### GGML_CUDA_PASCAL_INT8_KQ
 

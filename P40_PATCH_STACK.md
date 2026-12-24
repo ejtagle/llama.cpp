@@ -50,12 +50,11 @@ MUL_MAT_ID results stock vs patched for every format; Qwen4-35B-A3B on two
 M4000s 11 -> 15.8 t/s writing. Their README also honestly documents limits
 (single card type, decode-only, not upstream).
 
-Other Maxwell forks examined and deliberately not taken:
+Other Maxwell forks examined:
 - sacroferno/llama-cpp-nodp4a-opt: full replacement MMVQ/MM/flash-attn
   kernels for cc<6.1 (53.5 -> 105.6 t/s on GTX 970, bit-identical output).
-  Rejected: 1300+ lines across 8 files, frozen to a Nov 3 upstream base,
-  collides with files our sm61opt stack rewrote (mmvq.cu, fattn.cu,
-  ggml-cuda.cu) - too large to port blind with no Maxwell card to validate.
+  Initially left out as too large/stale; **port of patch 02 is done in the
+  2026-12-24 update 2 below** (patches 01, 03-06 not ported).
 - average-user-887/llamaxwell-35: Occamy/Qwen3.6-model-specific plumbing
   (`GGML_CUDA_OCCAMY_*` flags), not general sm_52 work.
 - nuke1984/llama.cpp-maxwell: proof-of-work fork, llama.cpp v0.6.0, inactive.
@@ -160,6 +159,52 @@ All measured with `llama-bench -ngl 99 -fa on -t 8`; model files under
 `G:\models` (Dory 2.0 downloaded to the user model cache). Qwen4 does not fit
 24 GB at IQ3_S (27.75 GiB) and was run with 16 MoE layers on CPU, hence the
 larger run-to-run variance.
+
+## 2026-12-24 update 2: full sacroferno no-DP4A kernel port
+
+Ported the remainder of `sacroferno/llama-cpp-nodp4a-opt` patch
+`02-cuda-nodp4a.patch` (MIT, commit `f2e75bf`) on top of the existing narrow
+`mmv-nodp4a.cuh` port:
+
+- `mm-nodp4a.cuh`: `Q4_K`/`Q5_K` tiled GEMM for 5-256 columns (shared-memory
+  dequant + FP32 FMA) replacing the global dequant+cuBLAS path.
+- `fattn-dec-nodp4a.cuh`: decode FlashAttention over a `q8_0` KV cache,
+  `D = 128/256`, GQA ratio 4/8, up to 4 query columns.
+- Wiring in `mm.cu` + `fattn.cu` adapted to the current APIs (float2 Q
+  strides, trailing `fattn_bias_indexed` argument, current T_K_stride/T_V_stride
+  `launch_fattn` template); `column_invariant` support added to
+  `fattn-common.cuh`.
+- New runtime opt-in: **`GGML_CUDA_MAXWELL_NODP4A=1`**, still gated to
+  `cc < 6.1` (so the P40 never takes it). The code is compiled in every CUDA
+  build (including the default 52;61 fatbinary); the few-vector
+  `mmv-nodp4a` remains compiled only in the sm_52 pass.
+- New opt-in `GGML_CUDA_GRAPHS_PRE_VOLTA=1` enables CUDA graphs on pre-Volta
+  (Maxwell) for testing (the P40 already has graphs on by default via the
+  earlier Pascal patch).
+- `docs/build.md` updated.
+
+### P40 validation (local sm_61 CUDA 12.4 build)
+
+- Env unset and env=1 with the normal cc gate: no change on the P40
+  (Muse pp512 159.34 / 159.11 t/s, tg128 17.32 / 17.30 t/s — within run drift).
+- Forced the new kernels on the P40 with a temporary test-only cc override
+  (removed from the final code) to check numerics and see whether they could
+  speed up sm_61:
+  * `test-backend-ops MUL_MAT` q4_K/q5_K: **283/283 pass** on CUDA0.
+  * `test-backend-ops FLASH_ATTN_EXT` q8_0: **432/432 pass** on CUDA0.
+  * Speed (Muse pp with the forced no-DP4A GEMM): pp8 55.47 -> 25.58 t/s,
+    pp32 187.83 -> 106.36 t/s, pp128 281.62 -> 139.56 t/s (roughly half the
+    speed).
+  * Qwen4 35B-A3B with q8_0 KV (GQA 8, the covered FA case), tg64:
+    15.21 -> 13.86 t/s.
+  **No P40 speedup** — the DP4A/MMQ/FA paths on sm_61 are much faster.
+  Therefore these kernels remain strictly OPT-IN and cc<6.1-only.
+- Not yet tested on a real GTX 980 Ti (none here). The author's GTX 970
+  result is 53.5 -> 105.6 t/s (bit-identical greedy outputs/PPL) with the
+  full series; with the 52;61 release, enable with
+  `GGML_CUDA_MAXWELL_NODP4A=1` (and optionally `GGML_CUDA_GRAPHS_PRE_VOLTA=1`).
+  The same set's patches 01/03-06 (core fixes, recurrent fusions, batched
+  server sampling, H2D staging, WDDM copy) were not ported in this pass.
 
 ## Suggested launch flags (single P40, 24 GB)
 

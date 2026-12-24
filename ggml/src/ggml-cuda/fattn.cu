@@ -9,6 +9,10 @@
 #include "fattn-vec.cuh"
 #include "fattn.cuh"
 #include "fattn-bfp.cuh"
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+#include "fattn-dec-nodp4a.cuh"
+#include "nodp4a-opt.cuh"
+#endif
 
 template <int ncols1>
 __launch_bounds__(FATTN_KQ_STRIDE/2, 1)
@@ -890,7 +894,66 @@ static fattn_vec_case_t ggml_cuda_get_fattn_vec_case(const int64_t head_size, co
     return nullptr;
 }
 
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+// GPUs without __dp4a: attention of a few query tokens (one, or a token and its drafts) over a q8_0 K/V cache.
+// Every K/V row is read once for all heads of a GQA group and dequantized in registers (fattn-dec-nodp4a.cuh).
+// Runtime opt-in: GGML_CUDA_MAXWELL_NODP4A=1, and only on compute capability < 6.1 (Maxwell / P100).
+template <int D, int G>
+static void ggml_cuda_flash_attn_ext_dec_nodp4a_case(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    constexpr int NW = 4;
+    constexpr int T  = NW*(32/G); // rows per block step
+    fattn_kernel_t kernel = fattn_dec_nodp4a::attend<D, G, NW, fattn_dec_nodp4a::KV_Q8_0, fattn_dec_nodp4a::KV_Q8_0>;
+    launch_fattn<D, 1, G, char, char>(ctx, dst, kernel, NW, 0, T, false, false, false, false, WARP_SIZE, false,
+        /*column_invariant =*/ true);
+}
+
+static bool ggml_cuda_flash_attn_ext_dec_nodp4a(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    if (!ggml_cuda_maxwell_nodp4a_enabled()) {
+        return false;
+    }
+    const ggml_tensor * Q    = dst->src[0];
+    const ggml_tensor * K    = dst->src[1];
+    const ggml_tensor * V    = dst->src[2];
+    const ggml_tensor * mask = dst->src[3];
+
+    const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
+    if (!GGML_CUDA_CC_IS_NVIDIA(cc) || cc >= GGML_CUDA_CC_DP4A) {
+        return false;
+    }
+    float max_bias = 0.0f, logit_softcap = 0.0f;
+    memcpy(&max_bias,      (const float *) dst->op_params + 1, sizeof(float));
+    memcpy(&logit_softcap, (const float *) dst->op_params + 2, sizeof(float));
+    const int D = Q->ne[0];
+    const int gqa_ratio = Q->ne[2] / K->ne[2];
+    const auto aligned4 = [](const ggml_tensor * t) {
+        return (uintptr_t) t->data % 4 == 0 && t->nb[1] % 4 == 0 && t->nb[2] % 4 == 0 && t->nb[3] % 4 == 0;
+    };
+    const bool covered = Q->ne[1] <= 4 && K->type == GGML_TYPE_Q8_0 && V->type == GGML_TYPE_Q8_0 &&
+        (D == 128 || D == 256) && K->ne[0] == D && V->ne[0] == D && Q->ne[2] % K->ne[2] == 0 &&
+        (gqa_ratio == 4 || gqa_ratio == 8) && max_bias == 0.0f && logit_softcap == 0.0f &&
+        dst->src[4] == nullptr && dst->src[5] == nullptr && !ggml_flash_attn_ext_has_bias(dst) &&
+        (!mask || mask->ne[2] == 1) && K->ne[1] % 32 == 0 && aligned4(K) && aligned4(V) &&
+        Q->nb[0] == sizeof(float);
+    if (!covered) {
+        return false;
+    }
+    if (D == 256) {
+        gqa_ratio == 4 ? ggml_cuda_flash_attn_ext_dec_nodp4a_case<256, 4>(ctx, dst)
+                       : ggml_cuda_flash_attn_ext_dec_nodp4a_case<256, 8>(ctx, dst);
+    } else {
+        gqa_ratio == 4 ? ggml_cuda_flash_attn_ext_dec_nodp4a_case<128, 4>(ctx, dst)
+                       : ggml_cuda_flash_attn_ext_dec_nodp4a_case<128, 8>(ctx, dst);
+    }
+    return true;
+}
+#endif
+
 static void ggml_cuda_flash_attn_ext_vec(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if (ggml_cuda_flash_attn_ext_dec_nodp4a(ctx, dst)) {
+        return;
+    }
+#endif
     const ggml_tensor * Q = dst->src[0];
     const ggml_tensor * K = dst->src[1];
     const ggml_tensor * V = dst->src[2];

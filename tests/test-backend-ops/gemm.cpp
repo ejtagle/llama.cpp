@@ -950,6 +950,18 @@ static const ggml_type other_types[] = {
 #endif
 
 void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
+    // k-quant weights times batches of 9..256 columns (parallel sequences, short prompts): covers the CUDA path
+    // for GPUs without dp4a (sacroferno no-DP4A GEMM); rows not a multiple of the tile, columns spanning dim 2
+    for (ggml_type type_a : { GGML_TYPE_Q4_K, GGML_TYPE_Q5_K }) {
+        for (int64_t m : { 200, 2048 }) {
+            for (int64_t k : { 256, 2048 }) {
+                for (int64_t n : { 9, 17, 32, 33, 64, 100, 256 }) {
+                    test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, m, n, k, {1, 1}, {1, 1}));
+                }
+                test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, m, 20, k, {1, 1}, {2, 1}));
+            }
+        }
+    }
     // tiny inner dimension, e.g. NemoChonk hyper-connection read [3,1], mix [3,3], write [1,3]
     for (ggml_type type_a : {GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16}) {
         for (int64_t k : {1, 2, 3, 5, 8}) {

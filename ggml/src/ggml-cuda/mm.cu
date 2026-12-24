@@ -11,6 +11,11 @@
 #include "mmvf.cuh"
 #include "mmvq.cuh"
 #include "mm-small-k.cuh"
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+#include "mm-nodp4a.cuh"
+#include "mmv-nodp4a.cuh"
+#include "nodp4a-opt.cuh"
+#endif
 
 #include <cctype>
 #include <cstring>
@@ -472,6 +477,43 @@ static bool ggml_cuda_mul_mat_cublas(ggml_backend_cuda_context & ctx, const ggml
     }
 }
 
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+// GPUs without __dp4a: k-quant weights times a batch of fp32 columns (more than the few-vector kernels of
+// mmv-nodp4a.cuh handle, a few hundred at most). Dequantize tiles of the weights in shared memory instead of the
+// whole matrix in global memory before cuBLAS (mm-nodp4a.cuh). Columns may span dims 1-3 of src1/dst when they are
+// contiguous there. Returns false if not covered. Runtime opt-in: GGML_CUDA_MAXWELL_NODP4A=1; cc < 6.1 only.
+static bool ggml_cuda_mul_mat_nodp4a(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
+    const int cc = ggml_cuda_info().devices[ctx.device].cc;
+    if (!GGML_CUDA_CC_IS_NVIDIA(cc) || cc >= GGML_CUDA_CC_DP4A || !ggml_cuda_maxwell_nodp4a_enabled()) {
+        return false;
+    }
+    const int type_id = src0->type == GGML_TYPE_Q4_K ? 0 : src0->type == GGML_TYPE_Q5_K ? 1 : -1;
+    if (type_id < 0 || src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) {
+        return false;
+    }
+    const int64_t K = src0->ne[0], M = src0->ne[1];
+    const int64_t N = src1->ne[1]*src1->ne[2]*src1->ne[3];
+    const bool cols_contiguous =
+        src1->nb[2] == src1->nb[1]*src1->ne[1] && src1->nb[3] == src1->nb[2]*src1->ne[2] &&
+        dst->nb[2]  == dst->nb[1]*dst->ne[1]   && dst->nb[3]  == dst->nb[2]*dst->ne[2];
+    const bool covered = src0->ne[2] == 1 && src0->ne[3] == 1 && K % mm_nodp4a::QK == 0 &&
+        N > mmv_nodp4a::MAX_N && N <= mm_nodp4a::MAX_N && M <= INT_MAX && K <= INT_MAX && cols_contiguous &&
+        src0->nb[0] == ggml_type_size(src0->type) && src1->nb[0] == sizeof(float) && dst->nb[0] == sizeof(float) &&
+        (uintptr_t) src0->data % 16 == 0 && src0->nb[1] % 16 == 0 &&
+        (uintptr_t) src1->data % 16 == 0 && src1->nb[1] % 16 == 0 && dst->nb[1] % sizeof(float) == 0;
+    if (!covered) {
+        return false;
+    }
+    const int nsm = ggml_cuda_info().devices[ctx.device].nsm;
+    const int S = mm_nodp4a::splits((int) M, (int) N, (int) K, nsm);
+    ggml_cuda_pool_alloc<float> partial(ctx.pool(), S > 1 ? (size_t) S*M*N : 1);
+    mm_nodp4a::launch(type_id, src0->data, (const float *) src1->data, (float *) dst->data, partial.get(), (int) M, (int) N, (int) K,
+                      src0->nb[1], src1->nb[1] / sizeof(float), dst->nb[1] / sizeof(float), nsm, ctx.stream());
+    CUDA_CHECK(cudaGetLastError());
+    return true;
+}
+#endif
+
 // returns true if a scaled matmul applied its weight scale in-kernel (mmvq/mmq epilogue, cuBLASLt fp8 fold or cuBLAS alpha),
 // so the caller can skip the separate ggml_cuda_op_mul_mat_scale pass
 static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
@@ -551,6 +593,11 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
         ggml_cuda_mul_mat_f(ctx, src0, src1, nullptr, dst);
         return false;
     }
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if (ggml_cuda_mul_mat_nodp4a(ctx, src0, src1, dst)) {
+        return false;
+    }
+#endif
     if (!use_mmq_few && ggml_cuda_should_use_mmvq(src0->type, cc, ne11)) {
         const bool fold = scale_fold && ggml_cuda_should_fuse_mul_mat_vec_q(dst);
         ggml_cuda_mul_mat_vec_q(ctx, src0, src1, nullptr, dst, fold ? &fusion : nullptr);
