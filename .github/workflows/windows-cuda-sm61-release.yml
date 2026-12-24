@@ -204,12 +204,18 @@ jobs:
           7z a llama-bin-win-cpu-avx-x64.zip "$dst\*"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Upload artifact
+      - name: Upload CUDA artifact
         uses: actions/upload-artifact@v7
         with:
-          path: |
-            llama-bin-win-cuda-12.4-sm61-sm52-x64.zip
-            llama-bin-win-cpu-avx-x64.zip
+          name: llama-bin-win-cuda-12.4-sm61-sm52-x64
+          path: llama-bin-win-cuda-12.4-sm61-sm52-x64.zip
+          archive: false
+
+      - name: Upload CPU AVX artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: llama-bin-win-cpu-avx-x64
+          path: llama-bin-win-cpu-avx-x64.zip
           archive: false
 
       - name: Create/update release and upload
