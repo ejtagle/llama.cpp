@@ -12,6 +12,10 @@ name: Windows CUDA sm_61+sm_52 release
 # serves both cards. sm_52 SASS also carries compute_52 PTX, which a P100
 # (sm_60) can JIT.
 #
+# A second, CPU-only AVX package (no AVX2/FMA/F16C/BMI2, no CUDA runtime) is
+# built and published alongside the CUDA package for older CPUs such as the
+# Intel Core i3-2370M (Sandy Bridge).
+#
 # Uses only this repo's own conventions (windows-setup-cuda action, vcvarsall,
 # Ninja, ccache) - no external dependencies beyond GitHub-hosted runners.
 
@@ -83,6 +87,28 @@ jobs:
           set /A NINJA_JOBS=%NUMBER_OF_PROCESSORS%-1
           cmake --build build --config Release -j %NINJA_JOBS% --target llama-server llama-cli llama-bench
 
+      - name: Build CPU AVX
+        id: cmake_build_avx
+        shell: cmd
+        run: |
+          call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvarsall.bat" x64
+          cmake -S . -B build-avx -G "Ninja Multi-Config" ^
+            -DGGML_CUDA=OFF ^
+            -DGGML_NATIVE=OFF ^
+            -DGGML_AVX=ON ^
+            -DGGML_AVX2=OFF ^
+            -DGGML_AVX512=OFF ^
+            -DGGML_BMI2=OFF ^
+            -DGGML_AVX_VNNI=OFF ^
+            -DGGML_FMA=OFF ^
+            -DGGML_F16C=OFF ^
+            -DLLAMA_BUILD_TESTS=OFF ^
+            -DLLAMA_BUILD_EXAMPLES=OFF ^
+            -DLLAMA_BUILD_TOOLS=ON ^
+            -DLLAMA_BUILD_SERVER=ON
+          set /A NINJA_JOBS=%NUMBER_OF_PROCESSORS%-1
+          cmake --build build-avx --config Release -j %NINJA_JOBS% --target llama-server llama-cli llama-bench
+
       - name: Pack artifacts
         id: pack_artifacts
         run: |
@@ -142,16 +168,54 @@ jobs:
           7z a llama-bin-win-cuda-12.4-sm61-sm52-x64.zip "$dst\*"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+      - name: Pack CPU AVX artifact
+        id: pack_avx_artifacts
+        run: |
+          $dst = '.\dist-avx\'
+          if (Test-Path $dst) { Remove-Item $dst -Recurse -Force }
+          New-Item -ItemType Directory -Force -Path $dst | Out-Null
+          Copy-Item -Path .\build-avx\bin\Release\*.exe $dst -Force
+          Copy-Item -Path .\build-avx\bin\Release\*.dll $dst -Force
+          Copy-Item -Path .\licenses $dst -Recurse -Force
+          Copy-Item -Path .\P40_PATCH_STACK.md $dst -Force
+          # Reuse the VC++/OpenMP/OpenSSL runtime DLLs collected for the CUDA
+          # package. The CUDA runtime and ggml-cuda.dll are deliberately not
+          # part of this CPU-only package.
+          $runtime = Get-ChildItem .\dist -File | Where-Object {
+            $_.Name -match '^(msvcp140.*|vcruntime140.*|concrt140|vccorlib140|vcomp140|libssl-.*|libcrypto-.*)\.dll$'
+          }
+          if (-not $runtime) { throw "The CPU AVX package found no runtime DLLs in .\dist" }
+          Copy-Item -Path $runtime.FullName $dst -Force
+          foreach ($need in @('msvcp140.dll', 'vcruntime140.dll', 'vcomp140.dll')) {
+            if (-not (Test-Path (Join-Path $dst $need))) { throw "CPU AVX bundle is missing $need" }
+          }
+          if (-not (Get-ChildItem $dst -Filter 'libssl-*.dll')) { throw "CPU AVX bundle is missing OpenSSL" }
+
+          $expected = Get-ChildItem .\build-avx\bin\Release -File |
+            Where-Object { $_.Extension -in '.exe', '.dll' } |
+            Select-Object -ExpandProperty Name
+          $missing = $expected | Where-Object { -not (Test-Path (Join-Path $dst $_)) }
+          if ($missing) { throw "CPU AVX bundle is missing: $($missing -join ', ')" }
+          if (Get-ChildItem $dst -Filter '*cuda*') { throw "CPU AVX bundle must not contain CUDA modules" }
+
+          if (Test-Path llama-bin-win-cpu-avx-x64.zip) {
+            Remove-Item llama-bin-win-cpu-avx-x64.zip -Force
+          }
+          7z a llama-bin-win-cpu-avx-x64.zip "$dst\*"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
       - name: Upload artifact
         uses: actions/upload-artifact@v7
         with:
-          path: llama-bin-win-cuda-12.4-sm61-sm52-x64.zip
+          path: |
+            llama-bin-win-cuda-12.4-sm61-sm52-x64.zip
+            llama-bin-win-cpu-avx-x64.zip
           archive: false
 
       - name: Create/update release and upload
         uses: softprops/action-gh-release@v2
         with:
-          name: Windows CUDA sm_61+sm_52 build (${{ github.ref_name }} ${{ github.sha }})
+          name: Windows CUDA sm_61+sm_52 + CPU AVX build (${{ github.ref_name }} ${{ github.sha }})
           tag_name: windows-cuda-sm61-latest
           body: |
             Automatic build of the P40-optimized llama.cpp branch.
@@ -159,26 +223,31 @@ jobs:
             **Branch**: ${{ github.ref_name }}
             **Commit**: ${{ github.sha }}
 
-            Built with CUDA 12.4, `CMAKE_CUDA_ARCHITECTURES="52;61"` - a single fatbinary with embedded SASS for both Pascal (GTX 10-series / Tesla P40) and Maxwell (GTX 9-series / Tesla M40), MMQ forced, CUDA graphs enabled.
+            This release contains two Windows x64 packages:
 
-            ## Contents
-            - `llama-server.exe`, `llama-cli.exe`, `llama-bench.exe` and their `*-impl.dll`, `llama-common.dll`, `llama.dll`, `mtmd.dll` companions
-            - `ggml.dll`, `ggml-base.dll`, `ggml-cpu.dll`, `ggml-cuda.dll`
-            - CUDA 12.4 runtime DLLs (cudart, cublas, cublasLt)
-            - Microsoft Visual C++ runtime and OpenMP DLLs for a clean Windows install
-            - OpenSSL 3 runtime DLLs used by the CLI, server and client networking
-            - `P40_PATCH_STACK.md` and the project `licenses` directory
+            ## CUDA package (sm_61 + sm_52) — for NVIDIA GPUs
+            `llama-bin-win-cuda-12.4-sm61-sm52-x64.zip`
 
-            Extract the whole ZIP into one directory and run the EXEs from there. The web UI assets are embedded in `llama-server-impl.dll`; no external UI files are needed.
+            Built with CUDA 12.4, `CMAKE_CUDA_ARCHITECTURES="52;61"` - a single fatbinary with embedded SASS and compute_52 PTX for both Pascal (GTX 10-series / Tesla P40) and Maxwell (GTX 9-series / Tesla M40), MMQ forced, CUDA graphs enabled. Includes the CUDA 12.4 runtime DLLs (cudart, cublas, cublasLt). Its CPU fallback backend is the default x86-64 AVX2 build.
 
-            ## Notes
-            - One binary, both cards: the same exe runs the P40 patches (DP4A MMQ, int8 flash attention, lop3 unpackers) on compute 6.1, and upstream's stock Maxwell paths on compute 5.2 (cuBLAS GEMM; CUDA graphs auto-disabled below 6.1). No special build needed per card.
+            - One binary, both cards: the same exe runs the P40 patches (DP4A MMQ, int8 flash attention, lop3 unpackers) on compute 6.1, and upstream's stock Maxwell paths on compute 5.2 (cuBLAS GEMM; CUDA graphs are default-on for cc<6.1 in this fork). No special build needed per card.
             - Target GPUs: compute 6.1 (GTX 10-series except P100, Tesla P40) and compute 5.2 (GTX 9-series, Tesla M40). The sm_52 image also carries compute_52 PTX that a P100 (compute 6.0, no DP4A) can JIT.
             - The binary embeds this fork's Pascal patch stack; see `P40_PATCH_STACK.md` in the repo for what is included and how to A/B it.
 
+            ## CPU-only AVX package — for older x86-64 CPUs (e.g. Intel Core i3-2370M)
+            `llama-bin-win-cpu-avx-x64.zip`
+
+            CPU-only build, no CUDA runtime included. Compiled with `GGML_AVX=ON`, `GGML_AVX2=OFF`, `GGML_BMI2=OFF`, `GGML_FMA=OFF`, `GGML_F16C=OFF` and no AVX-512/VNNI; requires AVX (and SSE4.2). It does not require AVX2, FMA, F16C or BMI2, so it runs on Sandy Bridge (i3-2370M) and later CPUs that support AVX. Use this package when the CUDA/AVX2 package fails on an older CPU.
+
+            Contains `llama-server.exe`, `llama-cli.exe`, `llama-bench.exe`, the CPU-only backend (`ggml-cpu.dll`, no `ggml-cuda.dll`), Microsoft Visual C++ runtime, OpenMP and OpenSSL 3 DLLs, `P40_PATCH_STACK.md` and the `licenses` directory.
+
+            Extract the whole ZIP into one directory and run the EXEs from there. The web UI assets are embedded in `llama-server-impl.dll`; no external UI files are needed.
+
             > [!NOTE]
-            > This tag is a rolling "latest" pointer; the asset is always the newest build. Pin a specific commit by downloading from the matching workflow run's artifact instead.
-          files: llama-bin-win-cuda-12.4-sm61-sm52-x64.zip
+            > This tag is a rolling "latest" pointer; both assets are always the newest build. Pin a specific commit by downloading from the matching workflow run's artifact instead.
+          files: |
+            llama-bin-win-cuda-12.4-sm61-sm52-x64.zip
+            llama-bin-win-cpu-avx-x64.zip
           generate_release_notes: false
         env:
           GITHUB_TOKEN: ${{ github.token }}
