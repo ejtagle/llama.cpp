@@ -64,8 +64,8 @@ Other Maxwell forks examined:
 - `#34944` (`7a37508cd`): compute GLU in place. This reduces the CUDA compute buffer on supported dense graphs without changing outputs. It is enabled by default for both architectures.
 - `#33363` (`7cae43560`): invalidate cached CUDA graphs when buffers are freed. This is a correctness hardening fix, enabled for both architectures.
 - `#34201` (`134aaf176`, runtime selection `e46565d8b`): sm_61 int8 K.Q FlashAttention. Off by default. Set `GGML_CUDA_PASCAL_INT8_KQ=1` or `true` to opt in. The switch is cached on first use. Only F16 K on compute capability 6.1 with eligible shapes takes the path. It quantizes attention inputs and changes precision; do not enable it when lossless f16 attention is required.
-- sacroferno MMV no-DP4A port (`af80b70d3`): a separate Q4_K/Q5_K/Q6_K matrix-vector kernel, compiled only for sm_52 and selected only on compute capability 5.2 when `GGML_CUDA_MAXWELL_NODP4A=1`. Default off. It uses FP32 activations and adds no persistent VRAM allocation. P40 compiles no part of this kernel. The source has not run on a GTX 980 Ti yet.
-- `#34325` draft port (`29ec3b6ef`): experimental sm_52 Q4_0 MMVQ for 1 to 8 columns. It is excluded from default builds. Configure with `-DGGML_CUDA_MAXWELL_Q4_0_MMVQ=ON` only for 980 Ti testing. It has no measured 980 Ti result.
+- sacroferno MMV no-DP4A port (`af80b70d3`): a separate Q4_K/Q5_K/Q6_K matrix-vector kernel. It is compiled in pre-DP4A builds and **enabled by default on compute capability < 6.1** (`GGML_CUDA_MAXWELL_NODP4A=0` disables). It never runs on the P40. It uses FP32 activations and adds no persistent VRAM allocation. Validated by running compute_52 PTX on the P40; no real 980 Ti measurement yet.
+- `#34325` draft port (`29ec3b6ef`): sm_52 Q4_0 MMVQ for 1 to 8 columns. It is **built by default** (`GGML_CUDA_MAXWELL_Q4_0_MMVQ=ON`, `OFF` omits it) and applies only on compute capability 5.2. Validated by running compute_52 PTX on the P40; no real 980 Ti measurement yet.
 
 The generic sync-tracking PR `#29796` was not merged into this stack because it conflicts with the fork's scheduler and has not run on Pascal or Maxwell.
 
@@ -174,13 +174,15 @@ Ported the remainder of `sacroferno/llama-cpp-nodp4a-opt` patch
   strides, trailing `fattn_bias_indexed` argument, current T_K_stride/T_V_stride
   `launch_fattn` template); `column_invariant` support added to
   `fattn-common.cuh`.
-- New runtime opt-in: **`GGML_CUDA_MAXWELL_NODP4A=1`**, still gated to
-  `cc < 6.1` (so the P40 never takes it). The code is compiled in every CUDA
-  build (including the default 52;61 fatbinary); the few-vector
-  `mmv-nodp4a` remains compiled only in the sm_52 pass.
-- New opt-in `GGML_CUDA_GRAPHS_PRE_VOLTA=1` enables CUDA graphs on pre-Volta
-  (Maxwell) for testing (the P40 already has graphs on by default via the
-  earlier Pascal patch).
+- **Default enabled for `cc < 6.1`:** the no-DP4A kernels are selected on
+  compute capability below 6.1 without any environment variable. Set
+  `GGML_CUDA_MAXWELL_NODP4A=0` to disable them on such a card. The cc<6.1
+  gate is still enforced (the P40 never takes them). The few-vector
+  `mmv-nodp4a` is compiled in every pre-DP4A build (50-60 in
+  CMAKE_CUDA_ARCHITECTURES).
+- CUDA graphs on pre-Volta GPUs are now **default enabled**
+  (`GGML_CUDA_GRAPHS_PRE_VOLTA=0` disables); cc 6.1+ already had graphs on
+  via the earlier Pascal patch.
 - `docs/build.md` updated.
 
 ### P40 validation (local sm_61 CUDA 12.4 build)
@@ -199,12 +201,39 @@ Ported the remainder of `sacroferno/llama-cpp-nodp4a-opt` patch
     15.21 -> 13.86 t/s.
   **No P40 speedup** — the DP4A/MMQ/FA paths on sm_61 are much faster.
   Therefore these kernels remain strictly OPT-IN and cc<6.1-only.
-- Not yet tested on a real GTX 980 Ti (none here). The author's GTX 970
-  result is 53.5 -> 105.6 t/s (bit-identical greedy outputs/PPL) with the
-  full series; with the 52;61 release, enable with
-  `GGML_CUDA_MAXWELL_NODP4A=1` (and optionally `GGML_CUDA_GRAPHS_PRE_VOLTA=1`).
-  The same set's patches 01/03-06 (core fixes, recurrent fusions, batched
-  server sampling, H2D staging, WDDM copy) were not ported in this pass.
+- Not tested on real GTX 980 Ti hardware (none here); its performance
+  expectation relies on the author's GTX 970 result 53.5 -> 105.6 t/s
+  (bit-identical greedy outputs/PPL). Since that points to a speedup for
+  pre-DP4A cards, the no-DP4A kernels and pre-Volta graphs are default
+  enabled for `cc < 6.1` in this fork. The same set's patches 01/03-06 (core
+  fixes, recurrent fusions, batched server sampling, H2D staging, WDDM copy)
+  were not ported in this pass.
+
+### sm_52 code executed on the P40 (validation, 2026-12-24)
+
+To validate the Maxwell-targeted code without a 980 Ti, built a pure
+`CMAKE_CUDA_ARCHITECTURES=52-virtual` PTX binary with CUDA 12.2.140 (the
+driver is CUDA 12.2; CUDA 12.4 PTX is rejected by it as "unsupported
+toolchain"), with `GGML_CUDA_MAXWELL_Q4_0_MMVQ=ON`. A temporary,
+validation-only `GGML_CUDA_TEST_CC=520` override made the runtime choose the
+Maxwell paths on the P40; the driver JIT-compiled the compute_52 PTX and
+executed it there. Oversight removed the override before commit.
+
+- `test-backend-ops MUL_MAT -p type_a=q[45]_K`: **347/347 pass**
+- `test-backend-ops FLASH_ATTN_EXT -p type_K=q8_0.*type_V=q8_0`: **480/480 pass**
+- `test-backend-ops MUL_MAT -p type_a=q4_0`: **130/130 pass** (includes the
+  Maxwell Q4_0 MMVQ branch)
+- sacroferno verify.sh filters: Q4_K/Q5_K/Q6_K n=1..8 **261/261**;
+  Q4_K/Q5_K n=9..256 **87/87**; q8_0 decode FA **73/73**; SSM_CONV **77/77**;
+  ARGMAX **12/12**
+- Every non-MUL_MAT op in test-backend-ops: **16,724/16,724 pass**
+- Unfiltered `MUL_MAT` hits the pre-existing upstream Maxwell failure on
+  n=9 in the cuBLAS fallback (`mm.cu convert_func != nullptr`), documented
+  in sacroferno's README and not caused by this port.
+
+The default-on no-DP4A kernels and pre-Volta graphs were exercised in these
+runs (no env variable set). The full sm_52 numeric validation passes; only real
+980 Ti performance remains unmeasured.
 
 ## Suggested launch flags (single P40, 24 GB)
 

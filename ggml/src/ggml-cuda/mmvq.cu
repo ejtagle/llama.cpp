@@ -10,8 +10,7 @@
 #include "fusion.cuh"
 #include "unary.cuh"
 #include "vecdotq.cuh"
-#if defined(GGML_CUDA_MAXWELL_NODP4A) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && \
-    (!defined(__CUDA_ARCH__) || __CUDA_ARCH__ == 520)
+#if defined(GGML_CUDA_MAXWELL_NODP4A) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 #include "mmv-nodp4a.cuh"
 #endif
 
@@ -20,8 +19,7 @@
 #include <cstdlib>
 #include <type_traits>
 
-#if defined(GGML_CUDA_MAXWELL_NODP4A) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && \
-    (!defined(__CUDA_ARCH__) || __CUDA_ARCH__ == 520)
+#if defined(GGML_CUDA_MAXWELL_NODP4A) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 static_assert(mmv_nodp4a::QK == QK_K, "mmv-nodp4a QK must match the K-quant super-block size");
 static_assert(mmv_nodp4a::q4_K::bytes == sizeof(block_q4_K), "mmv-nodp4a Q4_K block size mismatch");
 static_assert(mmv_nodp4a::q5_K::bytes == sizeof(block_q5_K), "mmv-nodp4a Q5_K block size mismatch");
@@ -30,7 +28,10 @@ static_assert(mmv_nodp4a::q6_K::bytes == sizeof(block_q6_K), "mmv-nodp4a Q6_K bl
 static bool mmv_nodp4a_enabled() {
     static const bool enabled = []() {
         const char * env = std::getenv("GGML_CUDA_MAXWELL_NODP4A");
-        return env != nullptr && env[0] == '1' && env[1] == '\0';
+        if (env == nullptr) {
+            return true;
+        }
+        return env[0] == '1' && env[1] == '\0';
     }();
     return enabled;
 }
@@ -2002,15 +2003,14 @@ void ggml_cuda_mul_mat_vec_q(
     const int32_t *  ids_d = ids ? (const int32_t *)  ids->data : nullptr;
     void          *  dst_d =                           dst->data;
 
-#if defined(GGML_CUDA_MAXWELL_NODP4A) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && \
-    (!defined(__CUDA_ARCH__) || __CUDA_ARCH__ == 520)
+#if defined(GGML_CUDA_MAXWELL_NODP4A) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
     if (!ids && !fusion && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 && mmv_nodp4a_enabled()) {
         const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
         const int type_id = src0->type == GGML_TYPE_Q4_K ? 0 : src0->type == GGML_TYPE_Q5_K ? 1 :
                             src0->type == GGML_TYPE_Q6_K ? 2 : -1;
         const bool weight_alignment_ok = type_id == 2 ? ((uintptr_t) src0->data % 4) == 0 :
             type_id >= 0 && ((uintptr_t) src0->data % 16) == 0 && nb01 % 16 == 0;
-        if (GGML_CUDA_CC_IS_NVIDIA(cc) && cc == 520 && type_id >= 0 &&
+        if (GGML_CUDA_CC_IS_NVIDIA(cc) && cc < GGML_CUDA_CC_DP4A && type_id >= 0 &&
                 ne02 == 1 && ne03 == 1 && ne2 == 1 && ne3 == 1 && ne12 == 1 && ne13 == 1 &&
                 ne00 == ne10 && ne00 > 0 && ne00 <= INT_MAX && ne00 % mmv_nodp4a::QK == 0 &&
                 ne01 > 0 && ne01 <= INT_MAX && ne0 == ne01 && weight_alignment_ok &&

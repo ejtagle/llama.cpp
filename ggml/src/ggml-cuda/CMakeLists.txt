@@ -114,11 +114,11 @@ if (CUDAToolkit_FOUND)
 
     set(GGML_CUDA_HAS_SM52 OFF)
     foreach (ARCH IN LISTS CMAKE_CUDA_ARCHITECTURES)
-        if (ARCH STREQUAL "all" OR ARCH MATCHES "^52(-real|-virtual)?$")
+        if (ARCH STREQUAL "all" OR ARCH MATCHES "^(5[0-9]|60)(-real|-virtual)?$")
             set(GGML_CUDA_HAS_SM52 ON)
         endif()
     endforeach()
-    message(STATUS "ggml: Maxwell no-DP4A MMV kernels compiled: ${GGML_CUDA_HAS_SM52}")
+    message(STATUS "ggml: pre-DP4A no-DP4A MMV kernels compiled: ${GGML_CUDA_HAS_SM52}")
 
     file(GLOB   GGML_HEADERS_CUDA "*.cuh")
     list(APPEND GGML_HEADERS_CUDA "../../include/ggml-cuda.h")

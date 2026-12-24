@@ -3002,7 +3002,13 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
 #ifdef USE_CUDA_GRAPH
 static bool ggml_cuda_graph_set_enabled(ggml_backend_cuda_context * cuda_ctx, ggml_cuda_graph * graph) {
     if (graph->instances.empty()) {
-        static const bool graphs_pre_volta = std::getenv("GGML_CUDA_GRAPHS_PRE_VOLTA") != nullptr; // opt-in measurement switch
+        static const bool graphs_pre_volta = []() {
+            const char * env = std::getenv("GGML_CUDA_GRAPHS_PRE_VOLTA");
+            if (env == nullptr) {
+                return true;
+            }
+            return env[0] == '1' && env[1] == '\0';
+        }(); // default ON for pre-DP4A cards (Maxwell / P100); set =0 to disable
         if (ggml_cuda_info().devices[cuda_ctx->device].cc < GGML_CUDA_CC_DP4A && !graphs_pre_volta) {
             if (!graph->disable_due_to_gpu_arch && ggml_cuda_graph_debug_enabled()) {
                 GGML_LOG_DEBUG("%s: disabling CUDA graphs due to GPU architecture\n", __func__);
