@@ -1597,9 +1597,8 @@ static bool check_dory2_cache(const size_t seed, const float stdev, const std::v
     };
     for (const auto & cfg : configs) {
         auto metadata = get_gguf_ctx(LLM_ARCH_DORY2, false);
-        const LLM_KV kv(LLM_ARCH_DORY2);
-        gguf_set_val_u32(metadata.get(), kv(LLM_KV_NUM_LOOPS).c_str(), cfg.loops);
-        gguf_set_val_str(metadata.get(), kv(LLM_KV_RECURRENT_KV_CACHE_MODE).c_str(), cfg.cache_mode);
+        gguf_set_val_u32(metadata.get(), "dory2.num_loops", cfg.loops);
+        gguf_set_val_str(metadata.get(), "dory2.recurrent_kv_cache_mode", cfg.cache_mode);
         const auto run = [&](bool cpu, uint32_t n_ubatch) {
             auto model = get_model(metadata.get(), nullptr, seed, stdev, cpu ? std::vector<ggml_backend_dev_t>{} : devs,
                     LLAMA_SPLIT_MODE_LAYER, nullptr, false, cfg.n_gpu_layers);
@@ -1639,10 +1638,10 @@ static bool check_dory2_cache(const size_t seed, const float stdev, const std::v
             return false;
         }
         if (cfg.loops == 3 && strcmp(cfg.cache_mode, "last_loop") == 0) {
-            gguf_set_val_str(metadata.get(), kv(LLM_KV_RECURRENT_KV_CACHE_MODE).c_str(), "per_loop");
+            gguf_set_val_str(metadata.get(), "dory2.recurrent_kv_cache_mode", "per_loop");
             const auto per_loop = run(true, 4);
             const auto per_loop_full = run(true, 16);
-            gguf_set_val_str(metadata.get(), kv(LLM_KV_RECURRENT_KV_CACHE_MODE).c_str(), "last_loop");
+            gguf_set_val_str(metadata.get(), "dory2.recurrent_kv_cache_mode", "last_loop");
             const auto last_loop_full = run(true, 16);
             const size_t n_vocab = reference.size() / (tokens.size() + 1);
             if (std::equal(reference.end() - n_vocab, reference.end(), per_loop.end() - n_vocab) ||

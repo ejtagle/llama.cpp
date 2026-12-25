@@ -289,3 +289,153 @@ P40 and a Maxwell card (GTX 9-series / Tesla M40) unchanged.
 - MoE (Qwen4-35B-A3B class): x1.25-1.40 over master+MTP; x1.56-1.85 vs a
   naive no-MTP launch.
 - Prefill: x1.06-1.53 depending on the f16-layer/FA fraction of the graph.
+
+## 2026-12-25 update: upstream 5090ef288, sm61 v4, Pascal kv_rows gate, GDN fusion
+
+### Upstream merge and layer accounting
+
+Merged `ggml-org/llama.cpp` master through `5090ef288` (merge commit
+`e667238fb`). Upstream's new GLM-Loop support added `layer_reuse` and
+`llama_model_n_layer_offload()`, while Dory 2.0 has a non-trailing
+virtual-to-physical layer map. The conflict resolution unifies both:
+
+- `n_layer_physical()` returns `hparams.n_layer_all - layer_reuse.size()` by
+  default, overridden by Dory 2.0 with `pattern.size()`.
+- `layer_to_physical()` follows `layer_reuse` by default, overridden by Dory 2.0.
+- `n_layer_effective()` keeps upstream's virtual `llama_model_n_layer()` value
+  for GLM-Loop; Dory 2.0 reports `n_layer_physical() - n_layer_nextn`.
+- `llama_model_n_layer_offload()` delegates to `n_layer_physical()`.
+
+Both upstream GLM-Loop and Dory 2.0 architecture tests pass on CUDA0 after the
+merge.
+
+### Changes ported on 2026-12-25
+
+| Change | Source | Notes |
+|---|---|---|
+| sm61 v4 behavioral deltas | `s1mply-parad0x1cal/llama-cpp-sm61-optimizations` `7f5e678` (v4, upstream `868803eb`) | Updated the FlashAttention dispatch for the newer quantized tile kernel, excluded Q3_K from dense MMQ fusion, and restricted the `y1` prefetch to Q6_K `J>=40` / IQ3_XXS+TQ1_0 `J>=64`; this avoids the v3 occupancy regressions. |
+| Pascal `kv_rows` tile FlashAttention | upstream PR #35817 by Glittering (head `fc3b18a`) | Ported to the fork's `use_sparse`/`use_int8_kq` template variants. Gated to pre-DP4A NVIDIA (`cc < 610`) after P40 A/B showed the existing sm61 DP4A sparse-compaction path is faster. |
+| Gated RMS norm fusion for GDN layers | upstream PR #34808 by cswenor | Applies cleanly. Covers `qwen4exp`; Dory 2.0 gates before the norm and is not covered. |
+| Physical FFN counters for Dory 2.0 / GLM-Loop quantization | approach from Dory 1.0 PR #30306 | Counts real FFN tensors instead of virtual `n_layer_all` slots, so mixed quantization recipes use the actual layer count. |
+| Recurrent rollback depth for ngram drafts | `Escher2112/llama.cpp-maxwell` PR #2 `ngram-rollback` patch | Small common-params fix only affecting ngram drafters on recurrent models. |
+| Windows `test-llama-archs` link fix | this fork | Dory 2.0 test uses the internal `LLM_KV` class, which is not exported from the Windows DLL. Replaced those two GGUF key lookups with literal keys. |
+
+Build used for validation: Windows x64, VS2019 BuildTools, CUDA 12.4.131,
+CMake/Ninja, `CMAKE_CUDA_ARCHITECTURES="52;61"` (real cubins for both),
+`GGML_CUDA_FORCE_MMQ=ON`, `GGML_CUDA_GRAPHS=ON`,
+`GGML_CUDA_MAXWELL_Q4_0_MMVQ=ON`, `GGML_NATIVE=OFF`, tests and server enabled.
+The installed NVIDIA driver is 539.64 (CUDA 12.2 driver API); the runtime is
+CUDA 12.4.
+
+### Tesla P40 A/B measurements (24 GB, single card)
+
+Baseline is `e667238fb` (before the 2026-12-25 changes). `llama-bench` used
+`-ngl 99 -fa on -t 8`.
+
+| Model / test | Baseline | Candidate | Delta |
+|---|---:|---:|---:|
+| Dory 2.0 Q4_K_M pp1024 (two interleaved rounds, r3 mean) | 426.8 t/s | 425.8 t/s | -0.2% (parity) |
+| Dory 2.0 Q4_K_M tg64 (same) | 27.40 t/s | 27.42 t/s | +0.1% |
+| Qwen4 UD-IQ3_S q8 KV pp256 (warm pairs, r2 mean) | 620.0 t/s | 631.8 t/s | +1.9% |
+| Qwen4 UD-IQ3_S q8 KV tg32 (warm pairs, r2 mean) | 46.17 t/s | 46.67 t/s | +1.1% |
+| Qwen4 UD-IQ3_S q8 KV pp128 @ d8192 | 389.89 t/s | 457.40 t/s | **+17.3%** |
+| Qwen4 UD-IQ3_S q8 KV tg32 @ d8192 | 41.97 t/s | 43.50 t/s | **+3.6%** |
+
+Qwen4 used `-ctk q8_0 -ctv q8_0 -ot '(per_layer_token_embd|token_embd\.weight)=CPU'
+-b 1024 -ub 256`. The first Qwen4 short run was a cold outlier (pp256 488.3,
+tg32 45.08 on baseline); the table uses the two warm pairs run in both orders.
+Dory 2.0 pp256 results are noisier (single runs 367.2/27.49 baseline vs
+369.8/27.38 candidate; interleaved pp256 mean -1.5% with +-24 t/s spread),
+which is why the longer pp1024 A/B is the basis for the parity claim.
+
+### Why #35817 is disabled on sm_61 but kept for pre-DP4A cards
+
+With the new tile `kv_rows` path forced on the P40, it was slower than letting
+the fork's native sm61 DP4A FlashAttention compact the dense fallback mask
+(the `LLAMA_KV_ROWS_DISABLE=1` self-A/B):
+
+| Qwen4 test | kv_rows tile ON | kv_rows OFF | Result |
+|---|---:|---:|---|
+| q8 KV pp128 @ d8192 | 372.73 t/s | 457.19 t/s | ON -18.5% |
+| q8 KV tg32 @ d8192 | 41.96 t/s | 43.45 t/s | ON -3.4% |
+| q8 KV pp64 @ d16384 | 266.99 t/s | 296.84 t/s | ON -10.1% |
+| q8 KV tg32 @ d16384 | 40.19 t/s | 41.85 t/s | ON -4.0% |
+| q8 KV pp64 @ d32768 | 259.14 t/s | 273.64 t/s | ON -5.3% |
+| q8 KV tg32 @ d32768 | 39.65 t/s | 40.95 t/s | ON -3.2% |
+| f16 KV pp128 @ d8192 | 448.67 t/s | 468.55 t/s | ON -4.2% |
+| f16 KV tg32 @ d8192 | 43.83 t/s | 43.58 t/s | ON +0.6% |
+
+Therefore the final default keeps #35817 off on sm_61 (the DP4A kernel wins)
+and enables the tile `kv_rows` path only for pre-DP4A NVIDIA (`cc < 610`,
+e.g. sm_52 GTX 980 Ti and sm_60 P100) where no DP4A kernel exists and the
+tile path is the intended fallback. This matches the "switch off where it
+loses" requirement. The final default P40 numbers match the OFF column.
+
+### Correctness validation on the P40
+
+- Full `test-backend-ops -b CUDA0 -o FLASH_ATTN_EXT`: **4792/4792 pass**.
+- Before the sm_61 gate, targeted `FLASH_ATTN_EXT` kv_rows cases: **74/74 pass**
+  (including f16 and q8_0; unsupported q4_0 kv_rows cases are reported as not
+  supported as intended).
+- `test-backend-ops -b CUDA0 -o RMS_NORM_GATE`: **32/32 pass** (new GDN fusion).
+- `test-llama-archs -a dory2 -b CUDA0`: pass, NMSE 5.80e-07.
+- `test-llama-archs -a glm-loop -b CUDA0`: pass, NMSE 5.26e-07.
+- Both `llama-bench` models above load, run fully, and do not abort with the
+  final constrained build.
+
+### Evaluated but not applied
+
+- **Dory 1.0 PR #30306**: separate model architecture, large and conflicting;
+  its useful looped-model placement idea is already present for Dory 2.0. Its
+  CUDA precision change was withdrawn after review. Do not cherry-pick wholesale.
+- **Maxwell PR `Escher2112/llama.cpp-maxwell#2`** (M6000, same GM200 family as
+  GTX 980 Ti) reports Q4_K/Q5_K/Q6_K decode 41.1 -> 63.8 t/s and fixes the
+  K-quant aborts. It is the highest-value remaining 980 Ti work, but the
+  K-quant and FP32-weight-cache patches target an older tree, need manual
+  porting, and cannot be performance-validated without a Maxwell card. Not
+  applied. Only its tiny ngram-rollback patch was taken.
+- **s1mply v4** was ported for its missing behavior, not its header reorg.
+- **PR #35850** (Maxwell MMVQ table/warp selection): draft, no physical-card
+  validation; would replace the fork's measured 1-warp/4-row table. Not applied.
+- **PR #35124** (vectorize gated_delta_net): semantic conflicts with Dory 2.0's
+  rectangular `S_k`/`S_v` state and the BF16 prologue rounding. A literal merge
+  would corrupt Dory 2.0; hold for a dedicated port.
+- **PR #28118** (on-device speculative checkpoints): qwen4exp already has native
+  recurrent rollback via merged #28123; this draft has >1-cell-range crash
+  reports. Not needed here.
+- **PR #30792** (native q8_0 KV tile FA), **#31802** (MMA FA KV dequant),
+  **#34310** (Ampere cp.async MoE pipeline), **#35846** (Ampere+ mmq-few),
+  **#35734** (40-expert fused top-k; local Qwen4 has 256 experts), and
+  **#35646** (looped MoE cache) do not target the tested cards/models or are
+  superseded by the fork's sm61 DP4A attention.
+- **PR #35224** (`rms_norm_f32` sm61 launch bounds / `<emmintrin.h>`): already
+  present in the fork.
+- **SoloSpec follow-up commits** (PR #35316 head): cherry-pick cleanly but are
+  generalization/cleanup, not speed; they remove the old Glimmer mask fallback
+  and can fail startup without mask metadata. Deferred until upstream settles.
+- **vLLM**: #60149 (Dory 1.0) is merged; #69214 (Dory 2.0) is open and uses
+  modern-GPU Triton kernels, validated on GB300; #63150 (per-request loop
+  count) and #77203/#69836 are open; #63784 (looped self-speculative decoding)
+  is closed/unmerged. No directly portable Pascal/Maxwell kernel was found;
+  per-request loop counts and loop-draft self-speculation remain future ideas.
+
+### Using sm_52 PTX on an sm_61 P40
+
+The memory bandwidth is similar (Tesla P40 ~346 GB/s, reference GTX 980 Ti
+~337 GB/s), but they are not the same platform: sm_61 has native DP4A, more
+cores and different clocks/power limits; Maxwell sm_52 has no DP4A. Running a
+`compute_52`/`sm_52-virtual` PTX build on the P40 through driver JIT validates
+numerical behavior and crash-freedom only; JIT translates to sm_61 and cannot
+validate Maxwell scheduling, occupancy or speed. Do not treat P40 timings as
+980 Ti forecasts. Test the actual card for any sm_52-enabled path.
+
+### VRAM-aware enabling
+
+None of the changes added on 2026-12-25 increases steady-state VRAM: the
+qwen4exp GDN fusion removes launches, the kv_rows path is gated off on the P40,
+and the quantizer/rollback changes affect only quantization or optional ngram
+drafting. For future opt-ins that do use extra VRAM (for example the Maxwell
+FP32 weight cache or Strassen), the right design is a post-load runtime check
+using `ggml_backend_dev_memory()` free VRAM against the estimated extra bytes
+plus a safety margin, with an explicit override switch and no automatic
+enabling of precision-reducing paths (such as `GGML_CUDA_PASCAL_INT8_KQ`).

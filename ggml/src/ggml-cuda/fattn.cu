@@ -1138,13 +1138,25 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
         return kv_rows || gqa_ratio % 4 != 0 ? BEST_FATTN_KERNEL_NONE : BEST_FATTN_KERNEL_TILE;
     }
 
-    // without a bias only the MMA and vec kernels read K/V through kv_rows
+    // without a bias only the MMA, vec and tile kernels read K/V through kv_rows
     if (kv_rows) {
-        if (!(GGML_CUDA_CC_IS_NVIDIA(cc) && turing_mma_available(cc) && mask)) {
-            return BEST_FATTN_KERNEL_NONE;
-        }
         float logit_softcap = 0.0f;
         memcpy(&logit_softcap, (const float *) KQV->op_params + 2, sizeof(float));
+        if (!(GGML_CUDA_CC_IS_NVIDIA(cc) && turing_mma_available(cc))) {
+            // Pre-DP4A NVIDIA: the tile kernel gathers the listed rows for F16 and Q8_0 K/V.
+            // sm_61 keeps its native DP4A flash attention with sparse-mask compaction, which
+            // measured faster than this tile path up to 32K context on the P40.
+            const bool tile_kv = GGML_CUDA_CC_IS_NVIDIA(cc) && cc < GGML_CUDA_CC_DP4A && mask != nullptr &&
+                Q->ne[0] == K->ne[0] && Q->ne[0] == V->ne[0] && (Q->ne[0] == 128 || Q->ne[0] == 256) &&
+                logit_softcap == 0.0f && max_bias == 0.0f &&
+                ((K->type == GGML_TYPE_F16 && V->type == GGML_TYPE_F16) ||
+                 (K->type == GGML_TYPE_Q8_0 && V->type == GGML_TYPE_Q8_0 &&
+                  ggml_cuda_flash_attn_ext_tile_can_use_quant(cc, dst)));
+            return tile_kv ? BEST_FATTN_KERNEL_TILE : BEST_FATTN_KERNEL_NONE;
+        }
+        if (!mask) {
+            return BEST_FATTN_KERNEL_NONE;
+        }
 
         // the vec kernel reads quantized/bf16/f8 K/V in place, the MMA kernel would convert the whole cache to f16
         // only for K/V pairs with a compiled vec kernel, the f16 fallback of the vec kernel also converts the whole cache
@@ -1278,7 +1290,8 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
                 mask->ne[0] == n_kv && mask->ne[1] >= Q->ne[1] && mask->ne[2] == 1 &&
                 !dst->src[5] && max_bias == 0.0f && n_kv_max > 0 &&
                 4 * int64_t(n_kv_max) <= n_kv / 2;
-            const bool dp4a_sm61_supported = cc == GGML_CUDA_CC_DP4A &&
+            const bool dp4a_sm61_supported = GGML_CUDA_CC_IS_NVIDIA(cc) && cc == GGML_CUDA_CC_DP4A &&
+                !bias_indexed && !kv_rows &&
                 (Q->ne[0] == 128 || Q->ne[0] == 256) &&
                 (K->type == GGML_TYPE_Q8_0 || K->type == GGML_TYPE_Q4_0 || K->type == GGML_TYPE_Q4_1) &&
                 (V->type == GGML_TYPE_Q8_0 || V->type == GGML_TYPE_Q4_0 || V->type == GGML_TYPE_Q4_1) &&
@@ -1290,18 +1303,23 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
                 } else {
                     const bool gqa1_eligible = gqa_ratio == 1 && mask && mask->ne[2] == 1 && max_bias == 0.0f;
                     if (gqa_opt_applies || gqa1_eligible) {
-                        if (Q->ne[1] <= 4) {
-                            // When GQA % 8 == 0 and D == 128, flash_attn_tile uses ncols2 = 8 (vs 4 in dp4a_sm61),
-                            // winning at very short dense KV (n_kv <= 512) and long dense KV caches (n_kv > 2048).
-                            // When sparse compaction applies, dp4a_sm61 handles compact index lists directly.
-                            dp4a_sm61_prefer_vec = sparse_4col_applies ||
-                                !(Q->ne[0] == 128 && (gqa_ratio % 8 == 0) && (n_kv <= 512 || n_kv > 2048));
-                        } else {
-                            // B = 5..8 launches 2 tiles of <D, 4, 4> vs 1 tile of cols_per_block = 32 in flash_attn_tile.
-                            // Route dense D == 128 (and GQA >= 8 / low-Hkv D == 256) to tile_kernel past the 2K crossover.
-                            const bool long_tail_tile_wins = !sparse_4col_applies && n_kv > 2048 &&
-                                (Q->ne[0] == 128 || K->ne[2] <= 2 || gqa_ratio % 8 == 0);
-                            dp4a_sm61_prefer_vec = !long_tail_tile_wins;
+                        const bool tile_quant = ggml_cuda_flash_attn_ext_tile_can_use_quant(cc, dst);
+                        if (sparse_4col_applies) {
+                            dp4a_sm61_prefer_vec = true;
+                        } else if (!tile_quant) {
+                            if (Q->ne[1] <= 4) {
+                                dp4a_sm61_prefer_vec = !(Q->ne[0] == 128 && (gqa_ratio % 8 == 0) && (n_kv <= 512 || n_kv > 2048));
+                            } else {
+                                dp4a_sm61_prefer_vec = !(n_kv > 2048 && (Q->ne[0] == 128 || K->ne[2] <= 2 || gqa_ratio % 8 == 0));
+                            }
+                        } else if (Q->ne[0] == 256) {
+                            if (Q->ne[1] <= 4) {
+                                dp4a_sm61_prefer_vec = n_kv > 256 &&
+                                    (gqa_ratio <= 4 || (gqa_ratio <= 8 && n_kv <= 2048) || n_kv <= 1024);
+                            } else {
+                                dp4a_sm61_prefer_vec = gqa_ratio <= 4 &&
+                                    ((K->type == GGML_TYPE_Q4_0 && n_kv <= 4096) || (n_kv <= 1024 && Q->ne[1] >= 7));
+                            }
                         }
                     }
                 }

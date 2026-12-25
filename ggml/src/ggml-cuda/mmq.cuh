@@ -265,12 +265,12 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
 
     constexpr int sz = sizeof(block_q8_1_mmq) / sizeof(int);
     constexpr int nthreads_y = nwarps * warp_size;
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 610
-    // sm_61 by-1 register prefetch: the declarations are only referenced in the
-    // __CUDA_ARCH__ == 610 branch below; keep -Werror all-warnings clean elsewhere.
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 610
     constexpr int y1_regs_n  = (J * MMQ_TILE_Y_K + nthreads_y - 1) / nthreads_y;
     constexpr bool use_y1_prefetch =
-        !fallback && J >= 24 && type != GGML_TYPE_Q2_K && type != GGML_TYPE_IQ4_XS;
+        !fallback && (
+            (type == GGML_TYPE_Q6_K && J >= 40) ||
+            ((type == GGML_TYPE_IQ3_XXS || type == GGML_TYPE_TQ1_0) && J >= 64));
 #endif
 
     for (int kb0 = kb0_start; kb0 < kb0_stop; kb0 += blocks_per_iter) {
@@ -287,7 +287,7 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
 
         __syncthreads();
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 610
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 610
         int y1_reg[use_y1_prefetch ? y1_regs_n : 1];
         if constexpr (use_y1_prefetch) {
             const int * by1 = y + ncols_y * ((kb0 * qk / ne_block) * sz + sz);
@@ -303,7 +303,7 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
 
         __syncthreads();
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 610
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 610
         if constexpr (use_y1_prefetch) {
 #pragma unroll
             for (int l0 = 0; l0 < J * MMQ_TILE_Y_K; l0 += nthreads_y) {
