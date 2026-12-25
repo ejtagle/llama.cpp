@@ -7,6 +7,8 @@ from .constants import MODEL_ARCH, MODEL_TENSOR, MODEL_TENSORS, TENSOR_NAMES
 
 class TensorNameMap:
     mappings_cfg: dict[MODEL_TENSOR, tuple[str, ...]] = {
+        MODEL_TENSOR.LOOP_GATE_0: ("loop_region_gate_1_0",),
+        MODEL_TENSOR.LOOP_GATE_1: ("loop_region_gate_1_1",),
         MODEL_TENSOR.HC_HEAD_READ: ("wide_residual_readout.read_logit",),
         MODEL_TENSOR.LOOP_COND_UP: ("model.loop_conditioner.mlp.0",),  # dory2
         MODEL_TENSOR.LOOP_COND_DOWN: ("model.loop_conditioner.mlp.2",),  # dory2

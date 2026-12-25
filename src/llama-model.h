@@ -991,6 +991,9 @@ struct llama_model {
 
     std::vector<llama_layer> layers;
 
+    // Trailing KV slots share the weights and device of these layers.
+    std::vector<uint32_t> layer_reuse;
+
     //Dense linear projections for SentenceTransformers models like embeddinggemma
     // For Sentence Transformers models structure see
     // https://sbert.net/docs/sentence_transformer/usage/custom_models.html#structure-of-sentence-transformer-models
@@ -1046,8 +1049,17 @@ struct llama_model {
     const float * tensor_split() const;
 
     uint32_t n_gpu_layers() const;
-    virtual uint32_t n_layer_physical() const { return hparams.n_layer_all; }
-    virtual int layer_to_physical(int il) const { return il; }
+    // Number of layers that actually own weights. Trailing KV slots (GLM-Loop) and
+    // looped layers (Dory 2.0) reuse a physical layer instead of allocating weights.
+    virtual uint32_t n_layer_physical() const { return hparams.n_layer_all - layer_reuse.size(); }
+    // Number of layers reported by the public API. Kept per-model: upstream counts
+    // virtual repeating slots (e.g. GLM-Loop), while Dory 2.0 reports its 5 distinct
+    // blocks because the loop count is runtime metadata.
+    virtual uint32_t n_layer_effective() const { return hparams.n_layer(); }
+    virtual int layer_to_physical(int il) const {
+        const int n_phys = (int) n_layer_physical();
+        return il < n_phys ? il : (int) layer_reuse.at(il - n_phys);
+    }
     llama_split_mode split_mode() const;
     llama_load_mode  load_mode()  const;
     bool no_alloc() const;
