@@ -439,3 +439,88 @@ FP32 weight cache or Strassen), the right design is a post-load runtime check
 using `ggml_backend_dev_memory()` free VRAM against the estimated extra bytes
 plus a safety margin, with an explicit override switch and no automatic
 enabling of precision-reducing paths (such as `GGML_CUDA_PASCAL_INT8_KQ`).
+
+## 2026-12-25 update 2: Maxwell K-quant/FP32 cache and GDN vectorization
+
+### Maxwell PR #2 port
+
+Ported `Escher2112/llama.cpp-maxwell` PR #2 onto current master:
+
+- dedicated Maxwell (sm_5x) Q4_K/Q5_K/Q6_K MMVQ kernels, including the
+  single-token coalesced shared-staging kernels and the multi-token
+  shared-weight-staging kernels;
+- the FP32 weight cache and its dequantizers, including the Q6_K transposed
+  layout and the Q6_K x FP32 outer-product kernel;
+- the opt-in Strassen product (`GGML_CUDA_STRASSEN=1`).
+
+The port had to be reconciled with the newer upstream MMVQ launcher
+(`mmvq_flags_ncols_dst_1`, per-`ncols` launch parameters). The Maxwell
+single-token dispatch was reinserted into upstream's `ncols_dst == 1` path,
+with the Maxwell table/shape guards. A legacy `VDR_Q6_K_Q8_1_MMQ` constant
+was restored only for the ported, currently-unused helper.
+
+Gating was preserved and checked:
+
+- FP32 weight cache: `cc < GGML_CUDA_CC_PASCAL`; on a P40 it returns
+  immediately, so no extra VRAM is consumed.
+- Strassen: `GGML_CUDA_STRASSEN` explicit opt-in and `cc >= 520 && cc < 600`.
+- Q6_K x FP32 outer-product kernel: `cc == 520` only.
+- Maxwell MMVQ kernels: `MMVQ_PARAMETERS_MAXWELL` only (sm_50/sm_52 in this
+  fatbinary; no P40 path changes).
+
+The original Maxwell GDN hunk was **not** taken: it predates the rectangular
+Dory 2.0 state and is superseded by the PR #35124 port below.
+
+### PR #35124 GDN vectorization, adapted for rectangular Dory 2.0
+
+Ported the #35124 `float4` load/store vectorization and the streamed-q update
+pass. The fork-required adaptations are:
+
+- kernel geometry uses `S_k` for the state row dimension and `S_v` for the
+  number of columns: `rows_per_lane = S_k / lanes_per_col`,
+  `vec4_per_lane = rows_per_lane / 4`, `warp_size = min(32, S_k)`;
+- all state offsets/strides use `col * S_k` and `S_k * S_v`; attention/v/g
+  strides remain `S_v`;
+- BF16 prologue rounding is preserved with `gdn_round_t<T>` at both the
+  `scale * x` and `* qk_scale` steps, including the deferred q scaling;
+- alignment fallback (`aligned_qk`) keeps scalar accesses for non-4-aligned
+  views; supported shapes include Dory 2.0's `S_k=64, S_v=32` rectangle.
+
+### Tesla P40 results for the new port (baseline `d75ba0a4a`)
+
+Dory 2.0 Q4_K_M, interleaved two rounds, `llama-bench -ngl 99 -fa on -t 8 -p 1024 -n 64 -r 3`:
+
+| metric | previous | new | delta |
+|---|---:|---:|---:|
+| pp1024 | 424.20 t/s (424.17, 424.24) | 434.76 t/s (435.07, 434.45) | **+2.5%** |
+| tg64 | 27.20 t/s (27.14, 27.26) | 27.42 t/s (27.24, 27.59) | **+0.8%** |
+
+Qwen4 UD-IQ3_S q8 KV at 8K depth, two warmed pairs:
+
+| metric | previous | new | delta |
+|---|---:|---:|---:|
+| pp128 @ d8192 | 461.70 t/s | 463.32 t/s | +0.35% (noise) |
+| tg32 @ d8192 | 44.20 t/s | 44.08 t/s | -0.3% (noise) |
+
+One initial Qwen4 run measured 393 t/s prefill on the previous binary and
+457 t/s on the new one, but a reverse-order run gave 462/463 t/s. That was a
+cold-run artifact; the warmed pairs above are the result to use.
+
+### Validation
+
+- `test-backend-ops -b CUDA0 -o GATED_DELTA_NET`: **109/109 pass**.
+- `test-llama-archs -a dory2 -b CUDA0`: pass (NMSE 4.98e-07).
+- `test-llama-archs -a glm-loop -b CUDA0`: pass (NMSE 2.89e-07).
+- `test-backend-ops -b CUDA0 -o MUL_MAT -p 'type_a=q[456]_K'`: **440/440 pass**
+  on the native P40 and with the 52-virtual validation below.
+- Built the final source as a pure `52-virtual` PTX binary with CUDA 12.2 and
+  a validation-only `GGML_CUDA_TEST_CC=520` override in a throwaway worktree.
+  On the P40 (driver JIT), `MUL_MAT` q4_K/q5_K/q6_K **440/440** and
+  `GATED_DELTA_NET` **109/109** pass. This exercises the Maxwell kernels
+  numerically; it is not a 980 Ti performance prediction. The override is not
+  present in the committed source.
+- The PTX run caught an upstream-launcher assertion that rejected Maxwell
+  Q6_K with 9..16 columns; the Maxwell exception (up to 16) was added.
+
+Still required: real GTX 980 Ti timing and thermal validation. The 52-virtual
+run only proves the port executes correctly through JIT.
