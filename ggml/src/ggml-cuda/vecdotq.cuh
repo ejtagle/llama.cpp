@@ -423,6 +423,67 @@ static __device__ __forceinline__ float vec_dot_q6_K_q8_1_impl_mmvq(
     return d*sumf;
 }
 
+// The Maxwell Q6_K shared-staging helper below was written against the legacy
+// MMQ vec-dot layout, where this was 8 32-element steps. The current unified
+// MMQ layout does not call it, but keep the constant for the ported helper.
+#define VDR_Q6_K_Q8_1_MMQ 8
+
+// contiguous v/x + u/y values
+static __device__ __forceinline__ float vec_dot_q6_K_q8_1_impl_mmq(
+    const int * __restrict__ v, const int * __restrict__ u, const int8_t * __restrict__ sc,
+    const float & d6, const float * __restrict__ d8) {
+
+    float sumf_d = 0.0f;
+
+    const int      sc_packed = get_int_b4(sc, 0);
+    const int8_t * sc_reg    = (const int8_t *) &sc_packed;
+
+#pragma unroll
+    for (int i0 = 0; i0 < VDR_Q6_K_Q8_1_MMQ; i0 += 4) {
+        int2 sumi_d = {0, 0}; // 2 q6_K scales per q8_1 scale
+
+#pragma unroll
+        for (int i = i0; i < i0 + 2; ++i) {
+            sumi_d.x = ggml_cuda_dp4a(v[2*i+0], u[2*i+0], sumi_d.x); // SIMD dot product
+            sumi_d.x = ggml_cuda_dp4a(v[2*i+1], u[2*i+1], sumi_d.x); // SIMD dot product
+
+            sumi_d.y = ggml_cuda_dp4a(v[2*i+4], u[2*i+4], sumi_d.y); // SIMD dot product
+            sumi_d.y = ggml_cuda_dp4a(v[2*i+5], u[2*i+5], sumi_d.y); // SIMD dot product
+        }
+
+        sumf_d += d8[i0/4] * (sc_reg[i0/2+0]*sumi_d.x + sc_reg[i0/2+1]*sumi_d.y);
+    }
+
+    return d6 * sumf_d;
+}
+
+// Maxwell (sm_5x) helpers for the one-token shared-staging kernels. Extend the arch check to Pascal when those kernels are tuned there.
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < GGML_CUDA_CC_PASCAL
+// Sum of 8 signed bytes from two words: xor 0x80 makes them unsigned, vabsdiff4 against 0 sums them.
+static __device__ __forceinline__ int ggml_cuda_maxwell_sum_signed_bytes8(const int u0, const int u1) {
+    int z = 0, acc;
+    asm("vabsdiff4.u32.u32.u32.add %0, %1, %2, %3;" : "=r"(acc) : "r"(u0 ^ 0x80808080), "r"(z), "r"(z));
+    asm("vabsdiff4.u32.u32.u32.add %0, %1, %2, %3;" : "=r"(acc) : "r"(u1 ^ 0x80808080), "r"(z), "r"(acc));
+    return acc - 1024;
+}
+
+// Dot of 4 unsigned weight bytes with 4 signed activation bytes, byte selects only.
+static __device__ __forceinline__ int ggml_cuda_maxwell_vmad4_u8s8(const int v, const int u) {
+    int z = 0, t0, t1;
+    asm("vmad.s32.u32.s32 %0, %1.b0, %2.b0, %3;" : "=r"(t0) : "r"(v), "r"(u), "r"(z));
+    asm("vmad.s32.u32.s32 %0, %1.b1, %2.b1, %3;" : "=r"(t0) : "r"(v), "r"(u), "r"(t0));
+    asm("vmad.s32.u32.s32 %0, %1.b2, %2.b2, %3;" : "=r"(t1) : "r"(v), "r"(u), "r"(z));
+    asm("vmad.s32.u32.s32 %0, %1.b3, %2.b3, %3;" : "=r"(t1) : "r"(v), "r"(u), "r"(t1));
+    return t0 + t1;
+}
+
+static __device__ __forceinline__ float ggml_cuda_maxwell_half_bits_to_float(const uint16_t h) {
+    union { uint16_t u; __half f; } x;
+    x.u = h;
+    return __half2float(x.f);
+}
+#endif // defined(__CUDA_ARCH__) && __CUDA_ARCH__ < GGML_CUDA_CC_PASCAL
+
 static __device__ __forceinline__ float vec_dot_q1_0_q8_1(
     const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
 
@@ -1311,4 +1372,3 @@ static __device__ __forceinline__ float vec_dot_iq4_xs_q8_1(
     const float d = __half2float(bq4->d) * __low2float(bq8_1[iqs/4].ds);
     return d * sumi;
 }
-

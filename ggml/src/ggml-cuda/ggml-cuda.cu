@@ -1251,6 +1251,7 @@ static void ggml_backend_cuda_buffer_free_buffer(ggml_backend_buffer_t buffer) {
 #ifdef USE_CUDA_GRAPH
     const bool notify = ctx != nullptr && buffer->size > 0 && ctx->dev_ptr != nullptr;
 #endif // USE_CUDA_GRAPH
+    ggml_cuda_f32_weight_cache_invalidate(ctx->dev_ptr, buffer->size);
     delete ctx;
 #ifdef USE_CUDA_GRAPH
     if (notify) {
@@ -1293,6 +1294,8 @@ static enum ggml_status ggml_backend_cuda_buffer_init_tensor(ggml_backend_buffer
 static void ggml_backend_cuda_buffer_memset_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor, uint8_t value, size_t offset, size_t size) {
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *) buffer->context;
 
+    const ggml_tensor * base = tensor->view_src ? tensor->view_src : tensor;
+    ggml_cuda_f32_weight_cache_invalidate(base->data, ggml_nbytes(base));
     ggml_cuda_set_device(ctx->device);
     CUDA_CHECK(cudaMemsetAsync((char *) tensor->data + offset, value, size, cudaStreamPerThread));
     CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
@@ -1301,6 +1304,8 @@ static void ggml_backend_cuda_buffer_memset_tensor(ggml_backend_buffer_t buffer,
 static void ggml_backend_cuda_buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *) buffer->context;
 
+    const ggml_tensor * base = tensor->view_src ? tensor->view_src : tensor;
+    ggml_cuda_f32_weight_cache_invalidate(base->data, ggml_nbytes(base));
     ggml_cuda_set_device(ctx->device);
 #ifdef GGML_USE_HIP
     if (size >= ggml_backend_cuda_buffer_context::staged_memcpy_min_bytes &&
@@ -1326,6 +1331,8 @@ static void ggml_backend_cuda_buffer_set_tensor_2d(ggml_backend_buffer_t buffer,
         size_t offset, size_t size, size_t n_copies, size_t stride_tensor, size_t stride_data) {
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *) buffer->context;
 
+    const ggml_tensor * base = tensor->view_src ? tensor->view_src : tensor;
+    ggml_cuda_f32_weight_cache_invalidate(base->data, ggml_nbytes(base));
     ggml_cuda_set_device(ctx->device);
 #ifdef GGML_USE_HIP
     if (size*n_copies >= ggml_backend_cuda_buffer_context::staged_memcpy_min_bytes &&
@@ -1357,12 +1364,20 @@ static void ggml_backend_cuda_buffer_set_tensor_n(ggml_backend_buffer_t buffer, 
 
     if (!ggml_cuda_pinned_memory_disabled() &&
             ggml_cuda_set_tensor_n(ctx->device, tensors, data, offsets, sizes, n_tensors)) {
+        for (size_t i = 0; i < n_tensors; i++) {
+            const ggml_tensor * base = tensors[i]->view_src ? tensors[i]->view_src : tensors[i];
+            ggml_cuda_f32_weight_cache_invalidate(base->data, ggml_nbytes(base));
+        }
         return;
     }
 
     for (size_t i = 0; i < n_tensors; i++) {
         if (sizes[i] == 0) {
             continue;
+        }
+        {
+            const ggml_tensor * base = tensors[i]->view_src ? tensors[i]->view_src : tensors[i];
+            ggml_cuda_f32_weight_cache_invalidate(base->data, ggml_nbytes(base));
         }
         CUDA_CHECK(cudaMemcpyAsync(
             (char *) tensors[i]->data + offsets[i],
