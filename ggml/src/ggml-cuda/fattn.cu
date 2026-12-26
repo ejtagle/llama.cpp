@@ -1143,14 +1143,16 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
         float logit_softcap = 0.0f;
         memcpy(&logit_softcap, (const float *) KQV->op_params + 2, sizeof(float));
         if (!(GGML_CUDA_CC_IS_NVIDIA(cc) && turing_mma_available(cc))) {
-            // Pre-DP4A NVIDIA: the tile kernel gathers the listed rows for F16 and Q8_0 K/V.
-            // sm_61 keeps its native DP4A flash attention with sparse-mask compaction, which
-            // measured faster than this tile path up to 32K context on the P40.
-            const bool tile_kv = GGML_CUDA_CC_IS_NVIDIA(cc) && cc < GGML_CUDA_CC_DP4A && mask != nullptr &&
+            // Pre-DP4A NVIDIA uses the tile row-list path at every context size. On sm_61 the
+            // native DP4A sparse-mask compaction measured faster up to 32K context on the P40,
+            // so the tile path is enabled there for large cache capacities only.
+            const bool tile_cc = GGML_CUDA_CC_IS_NVIDIA(cc) &&
+                (cc < GGML_CUDA_CC_DP4A || (cc == GGML_CUDA_CC_DP4A && K->ne[1] > 32768));
+            const bool tile_kv = tile_cc && mask != nullptr &&
                 Q->ne[0] == K->ne[0] && Q->ne[0] == V->ne[0] && (Q->ne[0] == 128 || Q->ne[0] == 256) &&
                 logit_softcap == 0.0f && max_bias == 0.0f &&
                 ((K->type == GGML_TYPE_F16 && V->type == GGML_TYPE_F16) ||
-                 (K->type == GGML_TYPE_Q8_0 && V->type == GGML_TYPE_Q8_0 &&
+                 ((K->type == GGML_TYPE_Q4_0 || K->type == GGML_TYPE_Q8_0) && K->type == V->type &&
                   ggml_cuda_flash_attn_ext_tile_can_use_quant(cc, dst)));
             return tile_kv ? BEST_FATTN_KERNEL_TILE : BEST_FATTN_KERNEL_NONE;
         }

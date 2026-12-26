@@ -583,3 +583,51 @@ The all-SWA `swa_bound` pruning ABBA block gave decode 27.97 t/s vs
 (`LLAMA_DFLASH_SWA_BOUND=1`) until a final-prompt-aware or otherwise better
 chunked-prefill implementation is tested. A default-server smoke test
 confirmed the final binary no longer logs `SWA-bounded draft cache`.
+
+## 2026-12-26 update — Qwen4 900K on the P40
+
+The current Qwen4-35B-A3B Heretic script fits at 400K with q8_0 K/V (23,008 MiB
+used). q8_0 at 900K cannot fit. Two things were tested:
+
+### TurboQuant branch evaluation
+
+TheTom/llama-cpp-turboquant PR #430 (TurboQuant on upstream 2026-12-07) was
+fetched and built on Windows/P40. It does **not** solve Qwen4 on the P40:
+
+- Even q8_0 at 400K fails in its Qwen4 path because it lacks our Pascal QSA
+  work and falls into a large compute-buffer allocation.
+- TurboQuant's P40 flash-attention kernels are VEC-only and its `kv_rows`
+  dispatch requires Turing MMA/vec. Qwen4 QSA passes K/V row lists; the
+  branch's TILE kernel has no turbo KV decoder. It therefore rejects Qwen4
+  turbo KV on sm_61 before allocating the 900K context.
+  Integrating the branch with master produced 209 conflict hunks and
+  incompatible FA/fusion APIs; it was not committed.
+
+### Working P40 configuration (existing q4_0 KV)
+
+The existing `q4_0` KV type works on the P40's native tile quant path. The
+Pascal row-list TILE path was previously limited to pre-DP4A GPUs because the
+sm_61 sparse-mask compaction path was faster up to 32K context. This change
+enables the q4_0 and q8_0 TILE row-list path on sm_61 when the cache capacity
+exceeds 32K, preserving the old path for short contexts:
+
+- Qwen4 900K, q4_0 K/V for target and MTP draft (`-ctk/-ctv/-ctkd/-ctvd q4_0`),
+  default `-b 2048 -ub 1024`, MTP n-max 3, same CPU PLE/token-embedding
+  offloads: **ready**, **23,658 MiB used**, 918 MiB free; 16-token smoke
+  generation **12.17 t/s**.
+- Qwen4 400K, q8_0 K/V with the new row-list path: **22,220 MiB** (previously
+  23,008 MiB); 16-token smoke **12.44 t/s** (previous path 12.12 t/s).
+  The row-list fallback warnings are gone at both 400K and 900K.
+- Without MTP, q4_0 900K loaded at 24,434 MiB / default batch. With the new
+  path it loads at 23,658 MiB with MTP enabled.
+
+Qwen4 script changes:
+
+```
+-c 900000
+-ctk q4_0 -ctv q4_0 -ctkd q4_0 -ctvd q4_0
+```
+
+Keep the existing `-b 2048 -ub 1024`, MTP, PLE/token-embedding CPU offloads,
+and the rest of the script. q4_0 is 4.5 bits/value vs q8_0's 8.5; quality
+has not yet been compared with llama-perplexity/KL-divergence.
