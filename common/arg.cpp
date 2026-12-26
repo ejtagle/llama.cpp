@@ -2553,6 +2553,40 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_CACHE_TYPE_V"));
     add_opt(common_arg(
+        {"-ctks", "--cache-type-k-swa"}, "TYPE",
+        string_format(
+            "KV cache data type for K on sliding-window (SWA) layers\n"
+            "allowed values: %s\n"
+            "(default: follows -ctk)",
+            get_all_kv_cache_types().c_str()
+        ),
+        [](common_params &, const std::string & value) {
+            kv_cache_type_from_str(value);
+#ifdef _WIN32
+            _putenv_s("LLAMA_KV_SWA_TYPE_K", value.c_str());
+#else
+            setenv("LLAMA_KV_SWA_TYPE_K", value.c_str(), 1);
+#endif
+        }
+    ).set_env("LLAMA_KV_SWA_TYPE_K"));
+    add_opt(common_arg(
+        {"-ctvs", "--cache-type-v-swa"}, "TYPE",
+        string_format(
+            "KV cache data type for V on sliding-window (SWA) layers\n"
+            "allowed values: %s\n"
+            "(default: follows -ctv)",
+            get_all_kv_cache_types().c_str()
+        ),
+        [](common_params &, const std::string & value) {
+            kv_cache_type_from_str(value);
+#ifdef _WIN32
+            _putenv_s("LLAMA_KV_SWA_TYPE_V", value.c_str());
+#else
+            setenv("LLAMA_KV_SWA_TYPE_V", value.c_str(), 1);
+#endif
+        }
+    ).set_env("LLAMA_KV_SWA_TYPE_V"));
+    add_opt(common_arg(
         {"--hellaswag"},
         "compute HellaSwag score over random tasks from datafile supplied with -f",
         [](common_params & params) {
@@ -4455,6 +4489,13 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.speculative.draft.p_min = std::stof(value);
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_P_MIN"));
+    add_opt(common_arg(
+        {"--spec-draft-full-block"},
+        "keep the trained full draft block geometry for DFlash2 draft models and truncate only the returned draft prefix to --spec-draft-n-max (default: false)",
+        [](common_params & params) {
+            params.speculative.draft.full_block = true;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_FULL_BLOCK"));
     add_opt(common_arg(
         {"--spec-draft-backend-sampling"},
         {"--no-spec-draft-backend-sampling"},
