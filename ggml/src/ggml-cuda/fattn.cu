@@ -993,6 +993,8 @@ static bool ggml_cuda_fattn_kv_type_supported(const ggml_type type) {
         case GGML_TYPE_Q5_1:
         case GGML_TYPE_Q8_0:
         case GGML_TYPE_F8_E4M3:
+        case GGML_TYPE_TURBO3_0:
+        case GGML_TYPE_TURBO4_0:
             return true;
         default:
             return false;
@@ -1152,7 +1154,8 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
                 Q->ne[0] == K->ne[0] && Q->ne[0] == V->ne[0] && (Q->ne[0] == 128 || Q->ne[0] == 256) &&
                 logit_softcap == 0.0f && max_bias == 0.0f &&
                 ((K->type == GGML_TYPE_F16 && V->type == GGML_TYPE_F16) ||
-                 ((K->type == GGML_TYPE_Q4_0 || K->type == GGML_TYPE_Q8_0) && K->type == V->type &&
+                 ((K->type == GGML_TYPE_Q4_0 || K->type == GGML_TYPE_Q8_0 ||
+                   K->type == GGML_TYPE_TURBO3_0 || K->type == GGML_TYPE_TURBO4_0) && K->type == V->type &&
                   ggml_cuda_flash_attn_ext_tile_can_use_quant(cc, dst)));
             return tile_kv ? BEST_FATTN_KERNEL_TILE : BEST_FATTN_KERNEL_NONE;
         }

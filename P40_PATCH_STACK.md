@@ -592,7 +592,7 @@ used). q8_0 at 900K cannot fit. Two things were tested:
 ### TurboQuant branch evaluation
 
 TheTom/llama-cpp-turboquant PR #430 (TurboQuant on upstream 2026-12-07) was
-fetched and built on Windows/P40. It does **not** solve Qwen4 on the P40:
+fetched and built on Windows/P40. Out of the box it does **not** solve Qwen4 on the P40:
 
 - Even q8_0 at 400K fails in its Qwen4 path because it lacks our Pascal QSA
   work and falls into a large compute-buffer allocation.
@@ -600,8 +600,9 @@ fetched and built on Windows/P40. It does **not** solve Qwen4 on the P40:
   dispatch requires Turing MMA/vec. Qwen4 QSA passes K/V row lists; the
   branch's TILE kernel has no turbo KV decoder. It therefore rejects Qwen4
   turbo KV on sm_61 before allocating the 900K context.
-  Integrating the branch with master produced 209 conflict hunks and
-  incompatible FA/fusion APIs; it was not committed.
+  Integrating the branch as-is produced 209 conflict hunks and incompatible
+  FA/fusion APIs. The KV codec and graph hooks were later integrated with
+  P40 TILE turbo3/turbo4 support added (see below).
 
 ### Working P40 configuration (existing q4_0 KV)
 
@@ -631,3 +632,55 @@ Qwen4 script changes:
 Keep the existing `-b 2048 -ub 1024`, MTP, PLE/token-embedding CPU offloads,
 and the rest of the script. q4_0 is 4.5 bits/value vs q8_0's 8.5; quality
 has not yet been compared with llama-perplexity/KL-divergence.
+
+## 2026-12-26 update 2 — TurboQuant KV integration
+
+TurboQuant KV types are integrated into master on top of the P40 q4_0
+row-list change:
+
+- GGML turbo KV block types and CPU codec, CUDA convert/set-rows/cpy paths,
+  and the Turbo WHT op (CPU implementation plus CUDA dispatch).
+- llama graph forward WHT on Q and inverse WHT on the attention output when
+  the K/V cache is turbo (the optional InnerQ scale is not enabled).
+- Indexer cache falls back to q8_0 when K is turbo because GET_ROWS has no
+  turbo KV kernel.
+- qwen4exp's Pascal row-list TILE path now has native turbo3/turbo4 KV
+  dequantization for head dims 128 and 256. The four TILE instances
+  (`turbo3/turbo4` × `D=128/256`) are compiled explicitly.
+- `SET_ROWS`/`CPY` support checks accept turbo3/turbo4.
+
+Scope: this is the KV codec path. TQ weight quantization types, KV streaming,
+MoE cache, and non-CPU/CUDA backends were excluded. `turbo2`, `turbo5`, and
+`turbo6` are still accepted by GGML but only turbo3/turbo4 are wired to the
+P40 TILE path.
+
+P40 results with the integrated build (Qwen4-35B-A3B Heretic, `-c 900000`,
+`-b 2048 -ub 1024`, MTP n-max 3, same PLE/token-embedding CPU offloads):
+
+| KV config | VRAM used | 16-token smoke |
+|---|---:|---:|
+| q8_0, 400K (regression) | 22,238 MiB | 14.38 t/s |
+| q4_0 target + q4_0 MTP KV, 900K | 23,676 MiB | 14.30 t/s |
+| **turbo3 target + turbo3 MTP KV, 900K** | **23,217 MiB** | **6.22 t/s** |
+| turbo4 target + turbo4 MTP KV, 900K | 24,429 MiB (load only) | CUDA error on first request |
+| turbo4 target + turbo4 MTP KV, 900K, `output.weight` also on CPU | 23,966 MiB | 3.29 t/s |
+
+Turbo3 fits at 900K with MTP and no extra offload beyond the existing
+PLE/token-embedding ones. Turbo4 needs `output.weight` on CPU as well.
+The indexer cache logs the expected q8_0 fallback for both.
+
+Validation on the integrated build:
+
+- `test-llama-archs -a qwen4exp -b CUDA0`: pass, NMSE 2.51e-07, mixed batch OK.
+- `test-backend-ops -b CUDA0 -o FLASH_ATTN_EXT`: 4792/4792 tests passed.
+- Generation smoke tests succeeded for q8_0, q4_0, turbo3, and turbo4.
+
+TurboQuant did not improve P40 speed: turbo3/turbo4 TILE KV is slower than
+q4_0 on this 16-token smoke, although it fits at 900K. Quality versus q4_0/q8_0
+has not yet been measured with perplexity/KL-divergence. Use turbo3 for the
+900K TurboQuant mode:
+
+```
+-c 900000
+-ctk turbo3 -ctv turbo3 -ctkd turbo3 -ctvd turbo3
+```

@@ -3,8 +3,10 @@
 #include "common-fastdiv.cuh"
 #include "common-float.cuh"
 #include "common-math.cuh"
+#include "common-reduce.cuh"
 #include "convert.cuh"
 #include "dequantize.cuh"
+#include "turbo-quant.cuh"
 
 #include <cstdint>
 
@@ -190,6 +192,94 @@ static __global__ void dequantize_block_q6_K(const void * __restrict__ vx, dst_t
 }
 
 template<typename dst_t>
+static __global__ void dequantize_block_q6_cr(const void * __restrict__ vx, dst_t * __restrict__ yy) {
+    const int64_t i = blockIdx.x;
+
+    __shared__ float buf[2][QK8_CR];
+    dequantize_q6_K(vx, i, buf[0], threadIdx.x);
+    __syncthreads();
+
+    float * rd = buf[0];
+    float * wr = buf[1];
+
+    for (int len = 4; len <= QK8_CR; len *= 4) {
+        const int half = len/4;
+        for (int j = threadIdx.x; j < QK8_CR; j += blockDim.x) {
+            const int base = j & ~(len - 1);
+            const int row  = (j/half) & 3;
+            const int col  = j & (half - 1);
+
+            const float a = rd[base + col];
+            const float b = rd[base + half + col];
+            const float c = rd[base + 2*half + col];
+            const float d = rd[base + 3*half + col];
+
+            wr[j] = row == 0 ?  a + b + c - d :
+                    row == 1 ?  a + b - c + d :
+                    row == 2 ?  a - b + c + d :
+                                -a + b + c + d;
+        }
+        __syncthreads();
+        float * tmp = rd;
+        rd = wr;
+        wr = tmp;
+    }
+
+    constexpr float scale = 1.0f/16.0f;
+    for (int j = threadIdx.x; j < QK8_CR; j += blockDim.x) {
+        yy[i*QK8_CR + j] = ggml_cuda_cast<dst_t>(rd[j]*scale);
+    }
+}
+
+template<int qk, int qr, dequantize_kernel_t dequantize_kernel, typename dst_t>
+static __global__ void dequantize_block_cr(const void * __restrict__ vx, dst_t * __restrict__ yy) {
+    const int64_t i = blockIdx.x;
+    const int i00 = 2*threadIdx.x;
+    const int ib = i*(QK8_CR/qk) + i00/qk;
+    const int iqs = (i00%qk)/qr;
+    const int iybs = i00 - i00%qk;
+    const int y_offset = qr == 1 ? 1 : qk/2;
+
+    __shared__ float buf[2][QK8_CR];
+    float2 v;
+    dequantize_kernel(vx, ib, iqs, v);
+    buf[0][iybs + iqs] = v.x;
+    buf[0][iybs + iqs + y_offset] = v.y;
+    __syncthreads();
+
+    float * rd = buf[0];
+    float * wr = buf[1];
+
+    for (int len = 4; len <= QK8_CR; len *= 4) {
+        const int half = len/4;
+        for (int j = threadIdx.x; j < QK8_CR; j += blockDim.x) {
+            const int base = j & ~(len - 1);
+            const int row  = (j/half) & 3;
+            const int col  = j & (half - 1);
+
+            const float a = rd[base + col];
+            const float b = rd[base + half + col];
+            const float c = rd[base + 2*half + col];
+            const float d = rd[base + 3*half + col];
+
+            wr[j] = row == 0 ?  a + b + c - d :
+                    row == 1 ?  a + b - c + d :
+                    row == 2 ?  a - b + c + d :
+                                -a + b + c + d;
+        }
+        __syncthreads();
+        float * tmp = rd;
+        rd = wr;
+        wr = tmp;
+    }
+
+    constexpr float scale = 1.0f/16.0f;
+    for (int j = threadIdx.x; j < QK8_CR; j += blockDim.x) {
+        yy[i*QK8_CR + j] = ggml_cuda_cast<dst_t>(rd[j]*scale);
+    }
+}
+
+template<typename dst_t>
 static __global__ void dequantize_block_iq2_xxs(const void * __restrict__ vx, dst_t * __restrict__ yy) {
     const int64_t i = blockIdx.x;
 
@@ -280,6 +370,188 @@ static void dequantize_block_cont_cuda(const void * __restrict__ vx, dst_t * __r
     dequantize_block_cuda<qk, qr, dequantize_kernel, dst_t>(vx, y, k, 1, 1, 1, k/qk, k/qk, k/qk, stream);
 }
 
+// turbo3/4/5/6 -> f16, a half-warp per 128-value block, 8 values per lane. The generic path above
+// reads the centroid table from __constant__ memory with per-thread indices, which serializes;
+// here each lane holds a table entry in a register and lookups are warp shuffles.
+// turbo5 has 32 centroids (one per lane), turbo6 has 64 (two per lane: c for codes 0-31, c_hi for 32-63).
+template <ggml_type type>
+static __global__ void k_dequantize_turbo_f16(const void * __restrict__ vx, half * __restrict__ y,
+        const uint32_t nblk, const uint3 nbr, const uint3 ne01, const uint3 ne02,
+        const int64_t s01, const int64_t s02, const int64_t s03) {
+    const int lane = threadIdx.x;
+    const int l    = lane % 16;
+    const float c  = type == GGML_TYPE_TURBO3_0 ? TURBO_CENTROIDS_3BIT[lane % 8] :
+                     type == GGML_TYPE_TURBO4_0 ? TURBO_CENTROIDS_4BIT[lane % 16] :
+                     type == GGML_TYPE_TURBO5_0 ? TURBO5_CENTROIDS[lane % 32] : TURBO6_CENTROIDS[lane % 32];
+    [[maybe_unused]] const float c_hi = type == GGML_TYPE_TURBO6_0 ? TURBO6_CENTROIDS[32 + lane % 32] : 0.0f;
+
+    // The loop bound is warp-uniform so every lane reaches the shuffles.
+    for (uint32_t w = blockIdx.x*blockDim.y + threadIdx.y; 2*w < nblk; w += gridDim.x*blockDim.y) {
+        const uint32_t ib    = 2*w + lane/16;
+        const bool     valid = ib < nblk;
+        const uint32_t ibc   = valid ? ib : 2*w;
+
+        const uint2 row = fast_div_modulo(ibc, nbr);   // x = row, y = block in row
+        const uint2 r1  = fast_div_modulo(row.x, ne01); // x = i02*ne03 part, y = i01
+        const uint2 r2  = fast_div_modulo(r1.x, ne02);  // x = i03, y = i02
+        const int64_t src = r2.x*s03 + r2.y*s02 + r1.y*s01 + row.y;
+
+        uint32_t qs;       // turbo4/5/6: low 4 bits of element m at bits 4m; turbo3: low 2 bits of element m at bits 2m
+        [[maybe_unused]] uint32_t hi = 0; // turbo3: high bit of element m at bit m; turbo5: sign bit m; turbo6: high 2 bits at bits 2m
+        float norm;
+        if constexpr (type == GGML_TYPE_TURBO3_0) {
+            const block_turbo3_0 * b = (const block_turbo3_0 *) vx + src;
+            qs   = *(const uint16_t *) (b->qs + 2*l);
+            hi   = b->signs[l];
+            norm = __half2float(b->norm);
+        } else if constexpr (type == GGML_TYPE_TURBO4_0) {
+            static_assert(sizeof(block_turbo4_0) == 66, "4-bit turbo4 layout expected");
+            const block_turbo4_0 * b = (const block_turbo4_0 *) vx + src;
+            qs   = uint32_t(*(const uint16_t *) (b->qs + 4*l)) | (uint32_t(*(const uint16_t *) (b->qs + 4*l + 2)) << 16);
+            norm = __half2float(b->norm);
+        } else if constexpr (type == GGML_TYPE_TURBO5_0) {
+            const block_turbo5_0 * b = (const block_turbo5_0 *) vx + src;
+            qs   = uint32_t(*(const uint16_t *) (b->qs + 4*l)) | (uint32_t(*(const uint16_t *) (b->qs + 4*l + 2)) << 16);
+            hi   = b->qh[l];
+            norm = __half2float(b->norm);
+        } else {
+            static_assert(type == GGML_TYPE_TURBO6_0, "unsupported turbo type");
+            const block_turbo6_0 * b = (const block_turbo6_0 *) vx + src;
+            qs   = uint32_t(*(const uint16_t *) (b->qs + 4*l)) | (uint32_t(*(const uint16_t *) (b->qs + 4*l + 2)) << 16);
+            hi   = *(const uint16_t *) (b->qh + 2*l);
+            norm = __half2float(b->norm);
+        }
+
+        half2 out[4];
+#pragma unroll
+        for (int m = 0; m < 8; m += 2) {
+            float v[2];
+#pragma unroll
+            for (int k = 0; k < 2; ++k) {
+                if constexpr (type == GGML_TYPE_TURBO6_0) {
+                    // codes 0-31 come from c, 32-63 from c_hi; both shuffles run on every lane
+                    const int code = ((qs >> (4*(m + k))) & 0xF) | (((hi >> (2*(m + k))) & 0x3) << 4);
+                    const float lo_v = ggml_cuda_shfl(c,    code & 31, 32);
+                    const float hi_v = ggml_cuda_shfl(c_hi, code & 31, 32);
+                    v[k] = (code < 32 ? lo_v : hi_v) * norm;
+                } else {
+                    const int idx = type == GGML_TYPE_TURBO3_0 ?
+                        ((qs >> (2*(m + k))) & 0x3) | (((hi >> (m + k)) & 1) << 2) :
+                        type == GGML_TYPE_TURBO5_0 ?
+                        turbo5_sm_to_code((qs >> (4*(m + k))) & 0xF, (hi >> (m + k)) & 1) :
+                        (qs >> (4*(m + k))) & 0xF;
+                    v[k] = ggml_cuda_shfl(c, idx, 32) * norm;
+                }
+            }
+            out[m/2] = __floats2half2_rn(v[0], v[1]);
+        }
+        if (valid) {
+            *(uint4 *) (y + int64_t(ib)*128 + 8*l) = *(const uint4 *) out;
+        }
+    }
+}
+
+template <ggml_type type>
+static void dequantize_turbo_f16_nc_cuda(const void * vx, half * y,
+        const int64_t ne00, const int64_t ne01, const int64_t ne02, const int64_t ne03,
+        const int64_t s01, const int64_t s02, const int64_t s03, cudaStream_t stream) {
+    GGML_ASSERT(ne00 % 128 == 0);
+    const int64_t nbr  = ne00 / 128;
+    const int64_t nblk = nbr*ne01*ne02*ne03;
+    GGML_ASSERT(nblk < (int64_t(1) << 31));
+    const dim3 block_dims(32, 8, 1); // 32 lanes = two blocks, also on 64-wide wavefronts
+    const int64_t nwarps  = (nblk + 1) / 2;
+    const int64_t nblocks = std::min<int64_t>((nwarps + 7) / 8, 1 << 20);
+    k_dequantize_turbo_f16<type><<<nblocks, block_dims, 0, stream>>>(vx, y, uint32_t(nblk),
+        init_fastdiv_values(nbr), init_fastdiv_values(ne01), init_fastdiv_values(ne02), s01, s02, s03);
+}
+
+template <ggml_type type>
+static void dequantize_turbo_f16_cuda(const void * vx, half * y, const int64_t k, cudaStream_t stream) {
+    dequantize_turbo_f16_nc_cuda<type>(vx, y, k, 1, 1, 1, k/128, k/128, k/128, stream);
+}
+
+// Fast warp-cooperative TQ4_1S dequant: one warp per 32-element block.
+// WHT via __shfl_xor_sync — 16× less compute than the per-element generic template.
+template <typename dst_t>
+static __global__ void k_dequantize_tq4_1s_warp(
+        const block_tq4_1s * __restrict__ vx, dst_t * __restrict__ y,
+        const int64_t n_elements) {
+    const int64_t block_idx = (int64_t)blockIdx.x * blockDim.y + threadIdx.y;
+    const int lane = threadIdx.x;
+    if (block_idx * 32 + lane >= n_elements) return;
+
+    const block_tq4_1s * blk = &vx[block_idx];
+    const float d = (lane < 16) ? __half2float(blk->d0) : __half2float(blk->d1);
+    const uint8_t idx = (blk->qs[lane / 2] >> ((lane & 1) * 4)) & 0xF;
+    float val = TQ4_CENTROIDS_WEIGHT[idx] * d;
+
+    #pragma unroll
+    for (int h = 1; h < 32; h <<= 1) {
+        float o = ggml_cuda_shfl_xor(val, h);
+        val = (lane & h) ? (o - val) : (val + o);
+    }
+    val *= 0.17677669529663688f * TQ_WEIGHT_SIGNS[lane];
+
+    y[block_idx * 32 + lane] = (dst_t)val;
+}
+
+template <typename dst_t>
+static void dequantize_tq4_1s_warp_cuda(const void * vx, dst_t * y, const int64_t k, cudaStream_t stream) {
+    GGML_ASSERT(k % 32 == 0);
+    const int64_t n_blocks = k / 32;
+    const int wpb = 4;
+    const dim3 block(32, wpb);
+    const dim3 grid((n_blocks + wpb - 1) / wpb);
+    k_dequantize_tq4_1s_warp<<<grid, block, 0, stream>>>((const block_tq4_1s *)vx, y, k);
+}
+
+// Non-contiguous version for general tensor layouts
+template <typename dst_t>
+static void dequantize_tq4_1s_warp_nc_cuda(const void * vx, dst_t * y,
+        const int64_t ne00, const int64_t ne01, const int64_t ne02, const int64_t ne03,
+        const int64_t s01, const int64_t s02, const int64_t s03, cudaStream_t stream) {
+    // For non-contiguous, fall back to generic per-element (rare path)
+    dequantize_block_cuda<QK_TQ4_1S, QR_TQ4_1S, dequantize_tq4_1s, dst_t>(vx, y, ne00, ne01, ne02, ne03, s01, s02, s03, stream);
+}
+
+// Warp-cooperative TQ3_4S dequant: one 32-lane group per 32-value sub-block, inverse WHT
+// through shuffles, as for TQ4_1S above.
+template <typename dst_t>
+static __global__ void k_dequantize_tq3_4s_warp(
+        const block_tq3_4s * __restrict__ vx, dst_t * __restrict__ y,
+        const int64_t n_elements) {
+    const int64_t sub_idx = (int64_t)blockIdx.x * blockDim.y + threadIdx.y;   // 32-value sub-block
+    const int lane = threadIdx.x;
+    if (sub_idx * 32 + lane >= n_elements) return;
+
+    const block_tq3_4s * sb = &vx[sub_idx / 4];
+    const int sub = (int) (sub_idx % 4);
+    const float2 d = tq3_4s_sub_scales(sb, sub);
+    const uint8_t * qp = sb->qs + 12*sub + 3*(lane / 8);
+    const uint32_t packed = (uint32_t) qp[0] | ((uint32_t) qp[1] << 8) | ((uint32_t) qp[2] << 16);
+    float val = TQ3_CENTROIDS_WEIGHT[(packed >> (3 * (lane % 8))) & 7] * (lane < 16 ? d.x : d.y);
+
+    #pragma unroll
+    for (int h = 1; h < 32; h <<= 1) {
+        float o = ggml_cuda_shfl_xor(val, h);
+        val = (lane & h) ? (o - val) : (val + o);
+    }
+    val *= 0.17677669529663688f * TQ_WEIGHT_SIGNS[lane];
+
+    y[sub_idx * 32 + lane] = (dst_t)val;
+}
+
+template <typename dst_t>
+static void dequantize_tq3_4s_warp_cuda(const void * vx, dst_t * y, const int64_t k, cudaStream_t stream) {
+    GGML_ASSERT(k % QK_TQ3_4S == 0);
+    const int64_t n_sub = k / 32;
+    const int wpb = 4;
+    const dim3 block(32, wpb);
+    const dim3 grid((n_sub + wpb - 1) / wpb);
+    k_dequantize_tq3_4s_warp<<<grid, block, 0, stream>>>((const block_tq3_4s *)vx, y, k);
+}
+
 static void dequantize_block_q8_0_f16_cuda(const void * __restrict__ vx, half * __restrict__ y, const int64_t k, cudaStream_t stream) {
     const int num_blocks = (k + CUDA_Q8_0_NE_ALIGN - 1) / CUDA_Q8_0_NE_ALIGN;
     if (k % CUDA_Q8_0_NE_ALIGN == 0) {
@@ -354,6 +626,24 @@ template<typename dst_t>
 static void dequantize_row_q6_K_cuda(const void * vx, dst_t * y, const int64_t k, cudaStream_t stream) {
     const int nb = k / QK_K;
     dequantize_block_q6_K<<<nb, 64, 0, stream>>>(vx, y);
+}
+
+template<typename dst_t>
+static void dequantize_row_q6_cr_cuda(const void * vx, dst_t * y, const int64_t k, cudaStream_t stream) {
+    const int nb = k / QK8_CR;
+    dequantize_block_q6_cr<<<nb, 64, 0, stream>>>(vx, y);
+}
+
+template<typename dst_t>
+static void dequantize_row_q5_cr_cuda(const void * vx, dst_t * y, const int64_t k, cudaStream_t stream) {
+    const int nb = k / QK8_CR;
+    dequantize_block_cr<QK5_0, QR5_0, dequantize_q5_0><<<nb, 128, 0, stream>>>(vx, y);
+}
+
+template<typename dst_t>
+static void dequantize_row_q8_cr_cuda(const void * vx, dst_t * y, const int64_t k, cudaStream_t stream) {
+    const int nb = k / QK8_CR;
+    dequantize_block_cr<QK8_0, QR8_0, dequantize_q8_0><<<nb, 128, 0, stream>>>(vx, y);
 }
 
 template<typename dst_t>
@@ -629,6 +919,12 @@ to_bf16_cuda_t ggml_get_to_bf16_cuda(ggml_type type) {
             return dequantize_row_q5_K_cuda;
         case GGML_TYPE_Q6_K:
             return dequantize_row_q6_K_cuda;
+        case GGML_TYPE_Q5_CR:
+            return dequantize_row_q5_cr_cuda;
+        case GGML_TYPE_Q6_CR:
+            return dequantize_row_q6_cr_cuda;
+        case GGML_TYPE_Q8_CR:
+            return dequantize_row_q8_cr_cuda;
         case GGML_TYPE_IQ2_XXS:
             return dequantize_row_iq2_xxs_cuda;
         case GGML_TYPE_IQ2_XS:
@@ -695,6 +991,12 @@ to_fp16_cuda_t ggml_get_to_fp16_cuda(ggml_type type) {
             return dequantize_row_q5_K_cuda;
         case GGML_TYPE_Q6_K:
             return dequantize_row_q6_K_cuda;
+        case GGML_TYPE_Q5_CR:
+            return dequantize_row_q5_cr_cuda;
+        case GGML_TYPE_Q6_CR:
+            return dequantize_row_q6_cr_cuda;
+        case GGML_TYPE_Q8_CR:
+            return dequantize_row_q8_cr_cuda;
         case GGML_TYPE_IQ2_XXS:
             return dequantize_row_iq2_xxs_cuda;
         case GGML_TYPE_IQ2_XS:
@@ -719,6 +1021,22 @@ to_fp16_cuda_t ggml_get_to_fp16_cuda(ggml_type type) {
             return dequantize_row_nvfp4_cuda;
         case GGML_TYPE_F8_E4M3:
             return convert_unary_cont_cuda<ggml_fp8_e4m3_t>;
+        case GGML_TYPE_TURBO3_0:
+            return dequantize_turbo_f16_cuda<GGML_TYPE_TURBO3_0>;
+        case GGML_TYPE_TURBO2_0:
+            return dequantize_block_cont_cuda<QK_TURBO2, QR_TURBO2, dequantize_turbo2_0>;
+        case GGML_TYPE_TURBO4_0:
+            return dequantize_turbo_f16_cuda<GGML_TYPE_TURBO4_0>;
+        case GGML_TYPE_TURBO6_0:
+            return dequantize_turbo_f16_cuda<GGML_TYPE_TURBO6_0>;
+        case GGML_TYPE_TURBO5_0:
+            return dequantize_turbo_f16_cuda<GGML_TYPE_TURBO5_0>;
+        case GGML_TYPE_TQ4_1S:
+            return dequantize_tq4_1s_warp_cuda<half>;  // fast warp-cooperative WHT
+        case GGML_TYPE_TQ3_1S:
+            return dequantize_block_cont_cuda<QK_TQ3_0, QR_TQ3_1S, dequantize_tq3_1s>;
+        case GGML_TYPE_TQ3_4S:
+            return dequantize_tq3_4s_warp_cuda;
         case GGML_TYPE_F32:
             return convert_unary_cont_cuda<float>;
         case GGML_TYPE_BF16:
@@ -758,6 +1076,12 @@ to_fp32_cuda_t ggml_get_to_fp32_cuda(ggml_type type) {
             return dequantize_row_q5_K_cuda;
         case GGML_TYPE_Q6_K:
             return dequantize_row_q6_K_cuda;
+        case GGML_TYPE_Q5_CR:
+            return dequantize_row_q5_cr_cuda;
+        case GGML_TYPE_Q6_CR:
+            return dequantize_row_q6_cr_cuda;
+        case GGML_TYPE_Q8_CR:
+            return dequantize_row_q8_cr_cuda;
         case GGML_TYPE_IQ2_XXS:
             return dequantize_row_iq2_xxs_cuda;
         case GGML_TYPE_IQ2_XS:
@@ -782,6 +1106,22 @@ to_fp32_cuda_t ggml_get_to_fp32_cuda(ggml_type type) {
             return dequantize_row_nvfp4_cuda;
         case GGML_TYPE_F8_E4M3:
             return convert_unary_cont_cuda<ggml_fp8_e4m3_t>;
+        case GGML_TYPE_TURBO3_0:
+            return dequantize_block_cont_cuda<QK_TURBO3, QR_TURBO3, dequantize_turbo3_0>;
+        case GGML_TYPE_TURBO2_0:
+            return dequantize_block_cont_cuda<QK_TURBO2, QR_TURBO2, dequantize_turbo2_0>;
+        case GGML_TYPE_TURBO4_0:
+            return dequantize_block_cont_cuda<QK_TURBO4, QR_TURBO4, dequantize_turbo4_0>;
+        case GGML_TYPE_TURBO6_0:
+            return dequantize_block_cont_cuda<QK_TURBO6, QR_TURBO6, dequantize_turbo6_0>;
+        case GGML_TYPE_TURBO5_0:
+            return dequantize_block_cont_cuda<QK_TURBO5, QR_TURBO5, dequantize_turbo5_0>;
+        case GGML_TYPE_TQ4_1S:
+            return dequantize_tq4_1s_warp_cuda<float>;  // fast warp-cooperative WHT
+        case GGML_TYPE_TQ3_1S:
+            return dequantize_block_cont_cuda<QK_TQ3_0, QR_TQ3_1S, dequantize_tq3_1s>;
+        case GGML_TYPE_TQ3_4S:
+            return dequantize_tq3_4s_warp_cuda;
         case GGML_TYPE_F16:
             return convert_unary_cont_cuda<half>;
         case GGML_TYPE_BF16:
@@ -822,6 +1162,22 @@ to_fp16_nc_cuda_t ggml_get_to_fp16_nc_cuda(ggml_type type) {
             return dequantize_block_cuda<QK8_0, QR8_0, dequantize_q8_0>;
         case GGML_TYPE_F8_E4M3:
             return convert_unary_cuda<ggml_fp8_e4m3_t>;
+        case GGML_TYPE_TURBO3_0:
+            return dequantize_turbo_f16_nc_cuda<GGML_TYPE_TURBO3_0>;
+        case GGML_TYPE_TURBO2_0:
+            return dequantize_block_cuda<QK_TURBO2, QR_TURBO2, dequantize_turbo2_0>;
+        case GGML_TYPE_TURBO4_0:
+            return dequantize_turbo_f16_nc_cuda<GGML_TYPE_TURBO4_0>;
+        case GGML_TYPE_TURBO6_0:
+            return dequantize_turbo_f16_nc_cuda<GGML_TYPE_TURBO6_0>;
+        case GGML_TYPE_TURBO5_0:
+            return dequantize_turbo_f16_nc_cuda<GGML_TYPE_TURBO5_0>;
+        case GGML_TYPE_TQ4_1S:
+            return dequantize_block_cuda<QK_TQ4_1S, QR_TQ4_1S, dequantize_tq4_1s>;
+        case GGML_TYPE_TQ3_1S:
+            return dequantize_block_cuda<QK_TQ3_0, QR_TQ3_1S, dequantize_tq3_1s>;
+        case GGML_TYPE_TQ3_4S:
+            return dequantize_block_cuda<QK_TQ3_4S, 1, dequantize_tq3_4s>;
         case GGML_TYPE_BF16:
             return convert_unary_cuda<nv_bfloat16>;
         default:
@@ -884,6 +1240,22 @@ to_fp32_nc_cuda_t ggml_get_to_fp32_nc_cuda(ggml_type type) {
             return dequantize_block_cuda<QK8_0, QR8_0, dequantize_q8_0>;
         case GGML_TYPE_F8_E4M3:
             return convert_unary_cuda<ggml_fp8_e4m3_t>;
+        case GGML_TYPE_TURBO3_0:
+            return dequantize_block_cuda<QK_TURBO3, QR_TURBO3, dequantize_turbo3_0>;
+        case GGML_TYPE_TURBO2_0:
+            return dequantize_block_cuda<QK_TURBO2, QR_TURBO2, dequantize_turbo2_0>;
+        case GGML_TYPE_TURBO4_0:
+            return dequantize_block_cuda<QK_TURBO4, QR_TURBO4, dequantize_turbo4_0>;
+        case GGML_TYPE_TURBO6_0:
+            return dequantize_block_cuda<QK_TURBO6, QR_TURBO6, dequantize_turbo6_0>;
+        case GGML_TYPE_TURBO5_0:
+            return dequantize_block_cuda<QK_TURBO5, QR_TURBO5, dequantize_turbo5_0>;
+        case GGML_TYPE_TQ4_1S:
+            return dequantize_block_cuda<QK_TQ4_1S, QR_TQ4_1S, dequantize_tq4_1s>;
+        case GGML_TYPE_TQ3_1S:
+            return dequantize_block_cuda<QK_TQ3_0, QR_TQ3_1S, dequantize_tq3_1s>;
+        case GGML_TYPE_TQ3_4S:
+            return dequantize_block_cuda<QK_TQ3_4S, 1, dequantize_tq3_4s>;
         case GGML_TYPE_BF16:
             return convert_unary_cuda<nv_bfloat16, float>;
         default:

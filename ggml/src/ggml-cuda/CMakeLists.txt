@@ -132,6 +132,13 @@ if (CUDAToolkit_FOUND)
     ggml_cuda_fattn_instances(${CMAKE_CURRENT_SOURCE_DIR} SRCS)
     list(APPEND GGML_SOURCES_CUDA ${SRCS})
 
+    list(APPEND GGML_SOURCES_CUDA
+        template-instances/fattn-tile-instance-turbo3_0-turbo3_0-dkq128-dv128.cu
+        template-instances/fattn-tile-instance-turbo3_0-turbo3_0-dkq256-dv256.cu
+        template-instances/fattn-tile-instance-turbo4_0-turbo4_0-dkq128-dv128.cu
+        template-instances/fattn-tile-instance-turbo4_0-turbo4_0-dkq256-dv256.cu
+    )
+
     ggml_add_backend_library(ggml-cuda
                              ${GGML_HEADERS_CUDA}
                              ${GGML_SOURCES_CUDA}
