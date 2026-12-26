@@ -1,3 +1,4 @@
+#define FATTN_TILE_TURBO_SPEED
 #include "../fattn-tile.cuh"
 
 DECL_FATTN_TILE_CASE(128, 128, GGML_TYPE_TURBO3_0, GGML_TYPE_TURBO3_0);

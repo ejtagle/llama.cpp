@@ -703,3 +703,51 @@ not yet been measured. Use turbo3 for the 900K TurboQuant mode:
 -c 900000
 -ctk turbo3 -ctv turbo3 -ctkd turbo3 -ctvd turbo3
 ```
+
+## 2026-12-26 update 3 — TurboQuant P40 decode speed
+
+The update-2 batch recommendation (`-b 2048 -ub 1024`) is superseded for
+TurboQuant at 900K. Two changes speed up the P40 TILE path:
+
+- The turbo3/turbo4 TILE loaders now live in `fattn-tile-turbo.cuh`, included
+  only by the four turbo template-instance files. The P40 float loader
+  precomputes the scaled centroids once per 128-value block and decodes eight
+  values from one batched byte read. turbo4 uses the antisymmetric 8-entry
+  centroid table (`idx & 8` chooses sign); turbo3 uses its normal 8-entry
+  table. A half-precision table was tested and was neutral (10.45 vs 10.37
+  t/s), so the float table was kept. `ptxas` reports 0 stack frame and 0
+  spills for the turbo4 instance.
+- Use `-b 512 -ub 256`: this also makes turbo4 fit with `output.weight` on GPU
+  (no extra CPU offload), which is worth ~2x on its own.
+
+64-token greedy decode after model load (`prompt=Hello`, MTP n-max 3,
+same PLE/token-embedding CPU offloads; the 1-token-prompt prefill number is
+not used for comparisons):
+
+| KV / build | b / ub | VRAM used | decode |
+|---|---:|---:|---:|
+| turbo3, before loader optimization | 2048 / 1024 | 23,197 MiB | 9.63 t/s |
+| turbo3, optimized loader | 2048 / 1024 | 23,199 MiB | 20.98 t/s |
+| turbo3, optimized | 1024 / 512 | 22,450 MiB | 22.28 t/s |
+| turbo3, optimized | 512 / 256 | 22,296 MiB | 23.17 t/s |
+| turbo4, optimized | 1024 / 512 | 23,660 MiB | 23.03 t/s |
+| turbo4, optimized | 2048 / 512 | 23,692 MiB | 23.42 t/s |
+| **turbo4, optimized** | **512 / 256** | **23,506 MiB** | **23.74 t/s** |
+| q4_0, same batch settings | 512 / 256 | 22,764 MiB | 27.40 t/s |
+
+Turbo3 is 2.2x faster than before on the same batch settings and
+turbo3/turbo4 now reach 85-87% of q4_0 decode on the P40. Turbo4 at
+`-b 1024 -ub 1024` failed during the first request (24,379 MiB used, too
+little free VRAM), so keep ubatch at 512 or lower.
+
+Quality is unchanged: 4K fixed-corpus PPL turbo3 5.7878 +/- 0.16304,
+turbo4 5.7730 +/- 0.16311. `test-llama-archs -a qwen4exp -b CUDA0` passes
+with NMSE 2.21e-07.
+
+Recommended TurboQuant 900K flags now:
+
+```
+-c 900000 -b 512 -ub 256 -fa on
+-ctk turbo4 -ctv turbo4 -ctkd turbo4 -ctvd turbo4
+-ot "(per_layer_token_embd|token_embd\.weight)=CPU"
+```

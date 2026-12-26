@@ -570,16 +570,8 @@ struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, false, oo
     flash_attn_load_tile_dequant<warp_size, nwarps, I, J, stride_tile, oob_check, KV_indirection, block_turbo3_0, half2, 8, dequantize_V_turbo3<half, 8>> {};
 
 template <int warp_size, int nwarps, int I, int J, int stride_tile, bool oob_check, bool KV_indirection>
-struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, false, oob_check, false, KV_indirection, false, block_turbo3_0, float> :
-    flash_attn_load_tile_dequant<warp_size, nwarps, I, J, stride_tile, oob_check, KV_indirection, block_turbo3_0, float, 4, dequantize_V_turbo3<float, 4>> {};
-
-template <int warp_size, int nwarps, int I, int J, int stride_tile, bool oob_check, bool KV_indirection>
 struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, false, oob_check, false, KV_indirection, false, block_turbo4_0, half2> :
     flash_attn_load_tile_dequant<warp_size, nwarps, I, J, stride_tile, oob_check, KV_indirection, block_turbo4_0, half2, 8, dequantize_V_turbo4<half, 8>> {};
-
-template <int warp_size, int nwarps, int I, int J, int stride_tile, bool oob_check, bool KV_indirection>
-struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, false, oob_check, false, KV_indirection, false, block_turbo4_0, float> :
-    flash_attn_load_tile_dequant<warp_size, nwarps, I, J, stride_tile, oob_check, KV_indirection, block_turbo4_0, float, 4, dequantize_V_turbo4<float, 4>> {};
 
 template <int warp_size, int nwarps, int I, int J, int stride_tile, bool oob_check, bool KV_indirection>
 struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, false, oob_check, false, KV_indirection, false, block_q4_0, half2> :

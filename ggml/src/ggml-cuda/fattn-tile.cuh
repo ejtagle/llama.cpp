@@ -6,6 +6,10 @@
 #include "common-math.cuh"
 #include "fattn-common.cuh"
 
+#ifdef FATTN_TILE_TURBO_SPEED
+#include "fattn-tile-turbo.cuh"
+#endif
+
 bool ggml_cuda_flash_attn_ext_tile_int8_kq_enabled();
 
 // INT8 K.Q for sm_61: DP4A is fast there, FP16 math is not.
