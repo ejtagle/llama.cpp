@@ -751,3 +751,18 @@ Recommended TurboQuant 900K flags now:
 -ctk turbo4 -ctv turbo4 -ctkd turbo4 -ctvd turbo4
 -ot "(per_layer_token_embd|token_embd\.weight)=CPU"
 ```
+
+### Bank-conflict-free follow-up
+
+The contiguous per-lane loader mapped each lane's columns to the same shared
+memory bank (up to 32-way conflicts for the V tile). For the active decode
+geometries (`tpr=8`/`tpr=16`, D=256) the loader now uses interleaved chunks
+with a per-row/block store-order rotation that spreads each warp's stores over
+all 32 banks. The scaled-centroid table is still computed once per 128-value
+block.
+
+ABBA on turbo4 900K, b512/ub256: old loader 20.529 / 20.605 t/s (mean 20.57),
+bank-free loader 20.953 / 20.924 t/s (mean 20.94), about **+1.8%**. An earlier
+tpr8-only block gave +1.5%. PPL is unchanged (turbo3 5.7878, turbo4 5.7730).
+A tpr32 variant was tested and rejected because it moved turbo4 PPL to 5.7889;
+the tpr32 path remains on the original mapping.
