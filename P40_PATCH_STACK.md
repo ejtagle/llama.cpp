@@ -524,3 +524,62 @@ cold-run artifact; the warmed pairs above are the result to use.
 
 Still required: real GTX 980 Ti timing and thermal validation. The 52-virtual
 run only proves the port executes correctly through JIT.
+
+## 2026-12-25 update 3 — Muse Glimmer 1.5 / DFlash2 ports
+
+Ported the Glimmer-relevant DFlash2 and SWA work on top of `f71265ebc`:
+
+- **#35740** — separate DFlash2 inject/draft graph arenas and reuse
+  `sched_no_out` across decode steps (enabled by default; PR reports
+  +3.2–3.6% on an RTX 3090 for the same Glimmer 1.5 + DFlash2 pair).
+- **#35503** — optional full-block DFlash2 draft geometry
+  (`--spec-draft-full-block`, default off).
+- **#35442** — independent SWA KV cache types
+  (`--cache-type-k-swa`, `--cache-type-v-swa`, in short `-ctks`/`-ctvs`;
+  opt-in, no behavior change when unset).
+- **vLLM #77665 idea** — the existing `swa_bound` DFlash prompt-injection
+  pruning was enabled for all-SWA DFlash2 drafts. The Glimmer draft has five
+  SWA layers but lacks the `dflash.hyper_connection.count` metadata that
+  previously gated this path. The all-SWA DFlash2 enable is **opt-in** with
+  `LLAMA_DFLASH_SWA_BOUND=1`; `=0` disables all pruning. It is not enabled by
+  default after the P40 A/B below. The existing hyper-connection DFlash path
+  is unchanged.
+
+### P40 A/B
+
+`llama-server`, Muse-Glimmer-1.5-30B UD-Q4_K_XL + DFlash2 Q4_K_M + Q8_0
+mmproj (`--no-mmproj-offload`), `-ngl 99 -ngld 99 -fa on -np 1 -c 16384`,
+q8_0 KV (main and draft), prompt 4,953 tokens, greedy, `n_predict=128`,
+`cache_prompt=false`, `--load-mode none`, `--cache-ram 8192`. Each ABBA block
+was baseline → candidate → candidate → baseline; the 32-token full-prompt
+warmup and a small warmup were discarded. Single measured request per block.
+GPU clocks stayed at 1531 MHz SM, temperature 66–71 °C, power 66–69 W.
+
+**n-max 3 / n-ubatch 128** (the PR #35740 geometry; candidate has #35740
+only, pruning disabled):
+
+| config | pp tok/s | tg tok/s |
+|---|---:|---:|
+| baseline runs | 148.42, 151.96 (avg 150.19) | 31.65, 31.61 (avg 31.63) |
+| candidate runs | 148.01, 152.75 (avg 150.38) | 31.98, 31.69 (avg 31.84) |
+
+Decode **+0.65%**, prefill flat (+0.13%, noise). This is far smaller than
+the PR’s RTX 3090 result but positive on the P40.
+
+**Draft-depth tuning is much larger than the PR itself:** the baseline at
+`--spec-draft-n-max 7` (default draft ubatch) averaged **27.87 t/s** in its
+ABBA block, versus **31.63 t/s** at `n-max 3 --spec-draft-n-ubatch 128`
+(**+13.5% decode**). The current Glimmer start scripts use `n-max 7`.
+
+At `n-max 7`, the optional flags did not help this 4,953-token prompt:
+`--spec-draft-full-block` was 27.90 t/s vs 27.95 t/s default; `p-min 0.7`
+was 27.90 t/s with acceptance 89/92 vs 101/175 (fewer draft tokens, no net
+speedup). Full-block remains worth testing at much longer context; its PR
+reported gains at 64K and neutral at 16K.
+
+The all-SWA `swa_bound` pruning ABBA block gave decode 27.97 t/s vs
+27.87 baseline (+0.3%, noise) and prefill 147.72/151.70 vs 151.61/151.37
+(no consistent gain; one low sample). It is therefore opt-in
+(`LLAMA_DFLASH_SWA_BOUND=1`) until a final-prompt-aware or otherwise better
+chunked-prefill implementation is tested. A default-server smoke test
+confirmed the final binary no longer logs `SWA-bounded draft cache`.

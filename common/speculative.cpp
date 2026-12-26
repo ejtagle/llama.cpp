@@ -1257,10 +1257,16 @@ protected:
             const bool all_swa = n_swa_dft > 1 &&
                 llama_model_n_layer(model_dft) == llama_model_n_layer_swa(model_dft);
             const bool has_hyper = llama_model_meta_val_str(model_dft, "dflash.hyper_connection.count", nullptr, 0) >= 0;
+            const char * swa_bound_env = getenv("LLAMA_DFLASH_SWA_BOUND");
+            const bool swa_bound_disabled = swa_bound_env != nullptr && atoi(swa_bound_env) == 0;
+            const bool swa_bound_opt_in  = swa_bound_env != nullptr && atoi(swa_bound_env) != 0;
             // DFlash2 drafts whose every layer is SWA (e.g. the Muse Glimmer 1.5 draft) cannot
             // attend to prompt features older than the window. Skip projecting those rows, the
             // same idea as vLLM's out-of-window DFlash context-projection skip.
-            const bool is_swa_bounded = all_swa && (has_hyper || this->type == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2);
+            // P40 A/B: this is neutral to slightly worse with default chunked prefill, so the
+            // all-SWA DFlash2 path is opt-in (LLAMA_DFLASH_SWA_BOUND=1) for now.
+            const bool is_swa_bounded = !swa_bound_disabled && all_swa &&
+                (has_hyper || (this->type == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2 && swa_bound_opt_in));
             if (is_swa_bounded) {
                 swa_bound = n_swa_dft - 1 + (int32_t) llama_n_rs_seq(ctx_tgt);
                 LOG_INF("%s: SWA-bounded draft cache: swa_bound=%d\n", __func__, swa_bound);
