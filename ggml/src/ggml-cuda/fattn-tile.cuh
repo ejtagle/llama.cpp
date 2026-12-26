@@ -575,7 +575,10 @@ static __device__ __forceinline__ void flash_attn_tile_iter_KQ(
     } else {
     constexpr int stride_tile_K = std::is_same_v<T_vec_dot, half2> ? nbatch_K/2 + cpy_ne : nbatch_K + cpy_ne;
     // Number of values per element of K, quantized data is addressed in blocks.
-    constexpr int K_ne = std::is_same_v<T_K, block_q4_0> ? QK4_0 : std::is_same_v<T_K, block_q8_0> ? QK8_0 : 2;
+    constexpr int K_ne = std::is_same_v<T_K, block_q4_0> ? QK4_0 :
+                         std::is_same_v<T_K, block_q8_0> ? QK8_0 :
+                         std::is_same_v<T_K, block_turbo3_0> ? QK_TURBO3 :
+                         std::is_same_v<T_K, block_turbo4_0> ? QK_TURBO4 : 2;
     if constexpr (nbatch_K % K_ne == 0) {
         flash_attn_load_tile<warp_size, nwarps, nbatch_fa, nbatch_K, stride_tile_K, false, oob_check, use_sparse, bias_indexed || use_sparse || use_kv_rows, false, T_K, T_vec_dot>
             (K_h2 + k_KQ_0/K_ne, KV_tmp, nbatch_K/2, stride_K2, k_VKQ_0, k_VKQ_sup, rows);

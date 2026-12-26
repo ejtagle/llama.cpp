@@ -402,8 +402,13 @@ llama_kv_cache::llama_kv_cache(
                     model.attn_rot ? "LLAMA_ATTN_ROT_DISABLE" : "llama_model_set_attn_rot");
         }
 
+        const auto is_turbo_kv = [](const ggml_type t) {
+            return t == GGML_TYPE_TURBO2_0 || t == GGML_TYPE_TURBO3_0 || t == GGML_TYPE_TURBO4_0 ||
+                   t == GGML_TYPE_TURBO5_0 || t == GGML_TYPE_TURBO6_0;
+        };
+
         bool attn_rot_k =
-            !attn_rot_disable &&
+            !attn_rot_disable && !is_turbo_kv(type_k) &&
             n_embd_head_k_all > 0 &&
             ggml_is_quantized(type_k) &&
             hparams.n_embd_head_k() % 64 == 0;
@@ -414,7 +419,7 @@ llama_kv_cache::llama_kv_cache(
         }
 
         const bool attn_rot_v =
-            !attn_rot_disable &&
+            !attn_rot_disable && !is_turbo_kv(type_v) &&
             n_embd_head_v_all > 0 &&
             ggml_is_quantized(type_v) &&
             hparams.n_embd_head_v() % 64 == 0;

@@ -631,7 +631,7 @@ Qwen4 script changes:
 
 Keep the existing `-b 2048 -ub 1024`, MTP, PLE/token-embedding CPU offloads,
 and the rest of the script. q4_0 is 4.5 bits/value vs q8_0's 8.5; quality
-has not yet been compared with llama-perplexity/KL-divergence.
+comparison is in update 2 below.
 
 ## 2026-12-26 update 2 — TurboQuant KV integration
 
@@ -648,6 +648,10 @@ row-list change:
   dequantization for head dims 128 and 256. The four TILE instances
   (`turbo3/turbo4` × `D=128/256`) are compiled explicitly.
 - `SET_ROWS`/`CPY` support checks accept turbo3/turbo4.
+- Two validation fixes: model-level Hadamard self-rotation is skipped for turbo
+  KV types (otherwise Qwen4's automatic quantized-cache rotation is applied on
+  top of TurboQuant's own WHT), and TILE's per-block element count `K_ne` now
+  recognizes turbo's 128-value blocks instead of falling back to 2.
 
 Scope: this is the KV codec path. TQ weight quantization types, KV streaming,
 MoE cache, and non-CPU/CUDA backends were excluded. `turbo2`, `turbo5`, and
@@ -661,24 +665,39 @@ P40 results with the integrated build (Qwen4-35B-A3B Heretic, `-c 900000`,
 |---|---:|---:|
 | q8_0, 400K (regression) | 22,238 MiB | 14.38 t/s |
 | q4_0 target + q4_0 MTP KV, 900K | 23,676 MiB | 14.30 t/s |
-| **turbo3 target + turbo3 MTP KV, 900K** | **23,217 MiB** | **6.22 t/s** |
-| turbo4 target + turbo4 MTP KV, 900K | 24,429 MiB (load only) | CUDA error on first request |
-| turbo4 target + turbo4 MTP KV, 900K, `output.weight` also on CPU | 23,966 MiB | 3.29 t/s |
+| **turbo3 target + turbo3 MTP KV, 900K** | **23,197 MiB** | **3.08 t/s** |
+| turbo4 target + turbo4 MTP KV, 900K, `output.weight` also on CPU | 23,946 MiB | 2.63 t/s |
 
 Turbo3 fits at 900K with MTP and no extra offload beyond the existing
 PLE/token-embedding ones. Turbo4 needs `output.weight` on CPU as well.
 The indexer cache logs the expected q8_0 fallback for both.
 
+Quality check (`llama-perplexity`, fixed 4K-context corpus, 4 chunks):
+
+| KV config | PPL |
+|---|---:|
+| q8_0 | 5.7686 +/- 0.16286 |
+| q4_0 | 5.7684 +/- 0.16286 |
+| turbo3 | 5.7839 +/- 0.16301 |
+| turbo4 | 5.7730 +/- 0.16311 |
+| q8_0 K + turbo4 V | 5.7592 +/- 0.16236 |
+| q8_0 K + turbo3 V | 5.7742 +/- 0.16277 |
+| turbo4 K + q8_0 V | 5.7840 +/- 0.16386 |
+
+The mixed-cache tests were useful diagnostics: before the TILE block-size
+fix, both-turbo PPL was ~14.5 while mixed caches were ~5.77, pointing at the
+TILE turbo decoder rather than TurboQuant's precision.
+
 Validation on the integrated build:
 
 - `test-llama-archs -a qwen4exp -b CUDA0`: pass, NMSE 2.51e-07, mixed batch OK.
-- `test-backend-ops -b CUDA0 -o FLASH_ATTN_EXT`: 4792/4792 tests passed.
+- `test-backend-ops -b CUDA0 -o FLASH_ATTN_EXT`: 4792/4792 tests passed (rechecked after final fixes below).
 - Generation smoke tests succeeded for q8_0, q4_0, turbo3, and turbo4.
 
 TurboQuant did not improve P40 speed: turbo3/turbo4 TILE KV is slower than
-q4_0 on this 16-token smoke, although it fits at 900K. Quality versus q4_0/q8_0
-has not yet been measured with perplexity/KL-divergence. Use turbo3 for the
-900K TurboQuant mode:
+q4_0 on this 16-token smoke, although it fits at 900K and 4K-context PPL is
+within ~0.3% of q4_0/q8_0. Longer-context quality (900K retrieval/needle) has
+not yet been measured. Use turbo3 for the 900K TurboQuant mode:
 
 ```
 -c 900000
