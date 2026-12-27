@@ -221,4 +221,9 @@ struct ggml_cuda_stream_context {
     void reset() {
         concurrent_events.clear();
     }
+
+    ggml_cuda_concurrent_event * fork_at(const ggml_tensor * node) {
+        auto it = concurrent_events.find(node);
+        return it != concurrent_events.end() ? &it->second : nullptr;
+    }
 };

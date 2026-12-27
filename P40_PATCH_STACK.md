@@ -842,10 +842,26 @@ enables it.
 - PR author measured +3.1-3.5% decode on Qwen4/RTX 5070 Ti, but that did not
   transfer to our Glimmer/P40 setup. Keep opt-in only.
 
-The remaining larger Unsloth Qwen4 PRs (#1008/#981/#982/#985/#986/#1040) are
-reviewed but not feasible standalone ports yet:
-their patches do not apply to our upstream base and depend on Unsloth-only
-prerequisite infrastructure (q8_1_once, dsv4_hc_pre_scaled, adapt_last, newer
-DFlash2 layout and internal-op plumbing). Standalone DFlash2 send-cap (#905),
-conv-fusion (#682), opt-in chain-cut (#988) and opt-in restricted head (#683)
-are included above.
+### Qwen4 delta-net pending gathers (Unsloth PR #982) — opt-in, P40 neutral
+
+Ported `LLAMA_RS_PENDING_FIRST` and `GGML_CUDA_GET_ROWS_JOIN`, the one-kernel
+join in getrows.cu/fusion.cu, the `build_rs_pending_first` delta-net hook and
+the Qwen4/qwen35/qwen3next call sites. Added the small stream-context
+`fork_at` helper. Both env switches must be set to enable it:
+`LLAMA_RS_PENDING_FIRST=1` and `GGML_CUDA_GET_ROWS_JOIN=1`.
+
+- P40 Qwen4, q4_0 KV, 900K cache, b512/ub256, warmed ABBA with 64-token runs:
+  off mean 34.65 vs on 35.28 t/s (+1.8%) in one pair, then off 34.59 vs on
+  33.45 t/s (-3.3%) in the repeat (large GPU clock noise).
+- Warm 256-token runs: off mean 29.185 vs on 29.284 t/s (+0.34%). All runs
+  overall are neutral within noise; no default enable. The PR author's ~4%
+  gain was measured together with #981 on an RTX 4090, not #982 alone on P40.
+
+The other five Qwen4 Unsloth PRs remain non-standalone: #1040 needs the
+Unsloth compact-indexer range-mask path; #1008 needs its qsa-topk/qsa-step
+indexer stack; #981/#985 need `dsv4_hc_pre_scaled` and `q8_1_once`; #986 needs
+its pre-existing `moe_tail` match infrastructure (its patch rejects). These
+are part of a large Unsloth-only stack (~700 changed files), not small
+backports. Standalone DFlash2 send-cap (#905), conv-fusion (#682), opt-in
+chain-cut (#988), opt-in restricted head (#683), and opt-in Qwen4 gather-join
+(#982) are included above.
