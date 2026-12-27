@@ -1,4 +1,5 @@
 #include "gated_delta_net.cuh"
+#include "gdn-rdna4.h"
 #include "gated-delta-net-mma.cuh"
 #include "ggml-cuda/common-context.cuh"
 #include "ggml-cuda/common-launch.cuh"
@@ -8,13 +9,115 @@
 #include "ggml-cuda/norm.cuh"
 
 #include <cstdint>
-#include <cstring>
+#include <cstdlib>
+
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && CUDART_VERSION >= 11000
+#include <atomic>
+#include <cuda_pipeline.h>
+#if __has_include("ggml-cuda/common-arch.cuh")
+#include "ggml-cuda/common-arch.cuh"
+#endif
+
+// Two warps share a head's Q/K row. Each group of eight lanes owns one state
+// column, with the same 16 products per lane and butterfly order as the scalar GDN.
+static __global__ __launch_bounds__(64) void gdn_prefill_24(
+        const float * q, const float * k, const float * v, const float * g, const float * beta,
+        const float * initial, float * dst, float * state, int n, float scale) {
+#ifdef CP_ASYNC_AVAILABLE
+    struct alignas(16) row {
+        float q[128], k[128], aux[10]; // eight V columns, log gate, beta
+    };
+    __shared__ row ring[4];
+    const int h = blockIdx.x;
+    const int base = 8*blockIdx.y;
+    const int tid = threadIdx.x;
+    const int col = base + tid/8;
+    const int lane = tid % 8;
+    const int addr = (h*128 + col)*128 + lane;
+
+    const float * aux = tid == 8 ? g + h : tid == 9 ? beta + h : v + h*128 + base + tid%8;
+    const int aux_stride = tid < 8 ? 24*128 : 24;
+
+    // Every lane commits a group, including empty ones to drain the tail.
+    auto stage = [&](int t) {
+        if (t < n) {
+            row & r = ring[t & 3];
+            const int off = (t*24 + h)*128;
+            const int j = 4*(tid % 32);
+            __pipeline_memcpy_async((tid < 32 ? r.k : r.q) + j, (tid < 32 ? k : q) + off + j, 16);
+            if (tid < 10) {
+                __pipeline_memcpy_async(r.aux + tid, aux + t*aux_stride, 4);
+            }
+            __syncwarp();
+        }
+        __pipeline_commit();
+    };
+
+    ggml_cuda_pdl_sync();
+#pragma unroll
+    for (int i = 0; i < 3; ++i) {
+        stage(i);
+    }
+    float s[16];
+#pragma unroll
+    for (int i = 0; i < 16; ++i) {
+        s[i] = initial[addr + 8*i];
+    }
+#pragma unroll 1
+    for (int t = 0; t < n; ++t) {
+        // Slots t, t+1, t+2 are committed. The barrier also retires all
+        // readers of t-1 before that slot is reused for t+3.
+        __pipeline_wait_prior(2);
+        __syncthreads();
+        stage(t + 3);
+        const row & r = ring[t & 3];
+        const float decay = expf(r.aux[8]);
+        float kv = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 16; ++i) {
+            kv += s[i]*r.k[lane + 8*i];
+        }
+        const float delta = (r.aux[tid/8] - decay*warp_reduce_sum<8>(kv))*r.aux[9];
+        float attn = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 16; ++i) {
+            s[i] = decay*s[i] + r.k[lane + 8*i]*delta;
+            attn += s[i]*r.q[lane + 8*i];
+        }
+        const float out = warp_reduce_sum<8, true>(attn);
+        if (lane == 0) {
+            dst[(t*24 + h)*128 + col] = out*scale;
+        }
+    }
+#pragma unroll
+    for (int i = 0; i < 16; ++i) {
+        state[addr + 8*i] = s[i];
+    }
+#else
+    NO_DEVICE_CODE;
+#endif
+}
+
+static bool gdn_prefill_24_enabled() {
+    static const bool enabled = [] {
+        const char * e = getenv("GGML_CUDA_GDN_PREFILL_24");
+        return e && e[0] == '1' && e[1] == 0;
+    }();
+    return enabled;
+}
+#endif
+
+// largest ubatch that still takes the prologue variant: it wins up to 8-16 tokens and ties at 16
+// (RDNA3.5/4, T4, A100), and loses from 32 tokens on
+#ifndef GDN_PROLOGUE_MAX_TOKENS
+#define GDN_PROLOGUE_MAX_TOKENS 16
+#endif
 
 constexpr int gdn_cols_per_warp = 4;
 
 // replay: pending tokens to run before the new ones (see ggml_gated_delta_net_ext)
 struct gdn_replay_args {
-    const float *   pk;    // [S_k, H_k, n_pend, n_seqs]
+    const float *   pk;    // [S_v, H_k, n_pend, n_seqs]
     const float *   pv;    // [S_v, H, n_pend, n_seqs]
     const float *   pgb;   // [g0, H, 2*n_pend, n_seqs], gates then betas
     const int32_t * n_rep; // [n_seqs]
@@ -46,263 +149,10 @@ static __device__ __forceinline__ float gdn_rms_norm_scale(const T * row, const 
     return rsqrtf(tmp / 128 + eps);
 }
 
-template <typename T>
-static __device__ __forceinline__ float gdn_round_t(const float x) {
-    return ggml_cuda_cast<float>(ggml_cuda_cast<T>(x));
-}
-
-template <typename T>
-static __device__ __forceinline__ float4 gdn_load_f4_aligned(const T * ptr, const int i4) {
-    if constexpr (std::is_same_v<T, float>) {
-        return ((const float4 *) ptr)[i4];
-    } else if constexpr (std::is_same_v<T, nv_bfloat16>) {
-        const uint2 raw = ((const uint2 *) ptr)[i4];
-        nv_bfloat162 lo, hi;
-        memcpy(&lo, &raw.x, sizeof(lo));
-        memcpy(&hi, &raw.y, sizeof(hi));
-        const float2 f0 = ggml_cuda_cast<float2>(lo);
-        const float2 f1 = ggml_cuda_cast<float2>(hi);
-        return make_float4(f0.x, f0.y, f1.x, f1.y);
-    } else {
-        const int i = i4 * 4;
-        return make_float4(
-            ggml_cuda_cast<float>(ptr[i]),
-            ggml_cuda_cast<float>(ptr[i + 1]),
-            ggml_cuda_cast<float>(ptr[i + 2]),
-            ggml_cuda_cast<float>(ptr[i + 3]));
-    }
-}
-
-template <typename T>
-static __device__ __forceinline__ float4 gdn_load_f4_scalar(const T * ptr, const int i4) {
-    const int i = i4 * 4;
-    return make_float4(
-        ggml_cuda_cast<float>(ptr[i]),
-        ggml_cuda_cast<float>(ptr[i + 1]),
-        ggml_cuda_cast<float>(ptr[i + 2]),
-        ggml_cuda_cast<float>(ptr[i + 3]));
-}
-
-template <typename T, int vec4_per_lane, int lanes_per_col, bool aligned4>
-static __device__ __forceinline__ void gdn_load_row_f4(
-        const T * ptr, const int lane_in_col, float4 (&out)[vec4_per_lane]) {
-    if constexpr (aligned4) {
-#pragma unroll
-        for (int r = 0; r < vec4_per_lane; r++) {
-            out[r] = gdn_load_f4_aligned(ptr, r * lanes_per_col + lane_in_col);
-        }
-    } else {
-#pragma unroll
-        for (int r = 0; r < vec4_per_lane; r++) {
-            out[r] = gdn_load_f4_scalar(ptr, r * lanes_per_col + lane_in_col);
-        }
-    }
-}
-
-template <int vec4_per_lane, int lanes_per_col>
-static __device__ __forceinline__ void gdn_store_row_f4(
-        float * ptr, const int lane_in_col, const bool aligned4, const float4 (&val)[vec4_per_lane]) {
-    if (aligned4) {
-#pragma unroll
-        for (int r = 0; r < vec4_per_lane; r++) {
-            ((float4 *) ptr)[r * lanes_per_col + lane_in_col] = val[r];
-        }
-    } else {
-#pragma unroll
-        for (int r = 0; r < vec4_per_lane; r++) {
-            const int i = (r * lanes_per_col + lane_in_col) * 4;
-            ptr[i]     = val[r].x;
-            ptr[i + 1] = val[r].y;
-            ptr[i + 2] = val[r].z;
-            ptr[i + 3] = val[r].w;
-        }
-    }
-}
-
-template <typename T, int S_k, int S_v, bool KDA, bool keep_rs_t, bool replay, int cols_per_warp, bool prologue, bool aligned_qk, int vec4_per_lane, int lanes_per_col>
-static __device__ __forceinline__ void gdn_token_loop(
-        const T * q, const T * k, const T * v, const float * g, const float * beta,
-        float * attn_data, float * state, float4 (&s_shard)[vec4_per_lane],
-        int64_t H, int64_t n_tokens,
-        int64_t sq1, int64_t sq2, int64_t sq3,
-        int64_t sv1, int64_t sv2, int64_t sv3,
-        int64_t sb1, int64_t sb2, int64_t sb3,
-        uint32_t h_idx, uint32_t sequence, uint32_t iq1, uint32_t iq3,
-        int lane, int col_in_warp, int lane_in_col, int col,
-        const uint3 neqk1_magic, float scale, int64_t state_slot_stride, int K,
-        const gdn_replay_args & rep) {
-    for (int t = 0; t < n_tokens; t++) {
-        const T * q_t = q + iq3 * sq3 + t * sq2 + iq1 * sq1;
-        const T * k_t = k + iq3 * sq3 + t * sq2 + iq1 * sq1;
-        const T * v_t = v + sequence * sv3 + t * sv2 + h_idx * sv1;
-
-        const int64_t gb_offset = sequence * sb3 + t * sb2 + h_idx * sb1;
-        const float * beta_t = beta + gb_offset;
-        const float * g_t    = g    + gb_offset * (KDA ? S_k : 1);
-
-        float beta_val = *beta_t;
-
-        // Cache k in registers; q is loaded in the update pass to keep register pressure <= 80
-        float4 k_reg[vec4_per_lane];
-        gdn_load_row_f4<T, vec4_per_lane, lanes_per_col, aligned_qk>(k_t, lane_in_col, k_reg);
-
-        [[maybe_unused]] float g_log = 0.0f;
-        if constexpr (!KDA) {
-            g_log = *g_t;
-        }
-
-        [[maybe_unused]] float scale_q = 1.0f;
-        if constexpr (prologue) {
-            // each step rounds as the op it stands for
-            const float scale_k = gdn_rms_norm_scale(k_t, lane, rep.eps);
-            scale_q = gdn_rms_norm_scale(q_t, lane, rep.eps);
-#pragma unroll
-            for (int r = 0; r < vec4_per_lane; r++) {
-                k_reg[r].x  = gdn_round_t<T>(scale_k * k_reg[r].x);
-                k_reg[r].x = gdn_round_t<T>(k_reg[r].x * rep.qk_scale);
-                k_reg[r].y  = gdn_round_t<T>(scale_k * k_reg[r].y);
-                k_reg[r].y = gdn_round_t<T>(k_reg[r].y * rep.qk_scale);
-                k_reg[r].z  = gdn_round_t<T>(scale_k * k_reg[r].z);
-                k_reg[r].z = gdn_round_t<T>(k_reg[r].z * rep.qk_scale);
-                k_reg[r].w  = gdn_round_t<T>(scale_k * k_reg[r].w);
-                k_reg[r].w = gdn_round_t<T>(k_reg[r].w * rep.qk_scale);
-            }
-
-            beta_val = 1.0f / (1.0f + expf(-beta_val));
-
-            const float alpha = g_log + rep.dt[h_idx];
-            g_log = ((alpha > 20.0f) ? alpha : log1pf(expf(alpha))) * rep.a[h_idx];
-        }
-
-        if constexpr (replay && !KDA) {
-            if (rep.st[0] != nullptr) {
-                // keep the inputs of this token pending: one CTA per k head writes k, each column its v
-                const bool first = blockIdx.z == 0 && threadIdx.y == 0 && col_in_warp == 0;
-                if (first && h_idx < neqk1_magic.z) {
-                    float * dk = rep.st[0] + sequence * rep.st3[0] + t * rep.st2[0] + h_idx * S_k;
-                    const bool dk_aligned4 = ((rep.st2[0] | rep.st3[0]) & 3) == 0 && ((uintptr_t) rep.st[0] & 15) == 0;
-                    gdn_store_row_f4<vec4_per_lane, lanes_per_col>(dk, lane_in_col, dk_aligned4, k_reg);
-                }
-                if (lane_in_col == 0) {
-                    rep.st[1][sequence * rep.st3[1] + t * rep.st2[1] + h_idx * S_v + col] = ggml_cuda_cast<float>(v_t[col]);
-                }
-                if (first && lane_in_col == 0) {
-                    rep.st[2][sequence * rep.st3[2] + t * rep.st2[2] + h_idx] = g_log;
-                    rep.st[3][sequence * rep.st3[3] + t * rep.st2[3] + h_idx] = beta_val;
-                }
-            }
-        }
-
-        if constexpr (!KDA) {
-            const float g_val = expf(g_log);
-
-            // kv[col] = (S^T @ k)[col] = sum_i S[i][col] * k[i]
-            float kv_shard = 0.0f;
-#pragma unroll
-            for (int r = 0; r < vec4_per_lane; r++) {
-                kv_shard += s_shard[r].x * k_reg[r].x + s_shard[r].y * k_reg[r].y
-                          + s_shard[r].z * k_reg[r].z + s_shard[r].w * k_reg[r].w;
-            }
-            float kv_col = warp_reduce_sum<lanes_per_col>(kv_shard);
-
-            // delta[col] = (v[col] - g * kv[col]) * beta
-            float delta_col = (ggml_cuda_cast<float>(v_t[col]) - g_val * kv_col) * beta_val;
-
-            // fused: S[i][col] = g * S[i][col] + k[i] * delta[col]
-            // attn[col] = (S^T @ q)[col] = sum_i S[i][col] * q[i]
-            float4 q_reg[vec4_per_lane];
-            gdn_load_row_f4<T, vec4_per_lane, lanes_per_col, aligned_qk>(q_t, lane_in_col, q_reg);
-
-            float attn_partial = 0.0f;
-#pragma unroll
-            for (int r = 0; r < vec4_per_lane; r++) {
-                if constexpr (prologue) {
-                    q_reg[r].x  = gdn_round_t<T>(scale_q * q_reg[r].x);
-                    q_reg[r].x = gdn_round_t<T>(q_reg[r].x * rep.qk_scale);
-                    q_reg[r].y  = gdn_round_t<T>(scale_q * q_reg[r].y);
-                    q_reg[r].y = gdn_round_t<T>(q_reg[r].y * rep.qk_scale);
-                    q_reg[r].z  = gdn_round_t<T>(scale_q * q_reg[r].z);
-                    q_reg[r].z = gdn_round_t<T>(q_reg[r].z * rep.qk_scale);
-                    q_reg[r].w  = gdn_round_t<T>(scale_q * q_reg[r].w);
-                    q_reg[r].w = gdn_round_t<T>(q_reg[r].w * rep.qk_scale);
-                }
-                s_shard[r].x = g_val * s_shard[r].x + k_reg[r].x * delta_col;
-                s_shard[r].y = g_val * s_shard[r].y + k_reg[r].y * delta_col;
-                s_shard[r].z = g_val * s_shard[r].z + k_reg[r].z * delta_col;
-                s_shard[r].w = g_val * s_shard[r].w + k_reg[r].w * delta_col;
-                attn_partial += s_shard[r].x * q_reg[r].x + s_shard[r].y * q_reg[r].y
-                              + s_shard[r].z * q_reg[r].z + s_shard[r].w * q_reg[r].w;
-            }
-
-            float attn_col = warp_reduce_sum<lanes_per_col, true>(attn_partial);
-
-            if (lane_in_col == 0) {
-                attn_data[col] = attn_col * scale;
-            }
-        } else {
-            // same arithmetic as the replay loop, so that a replayed state matches bit for bit
-            const float4 * g_t4 = (const float4 *) g_t;
-            float4 g_reg[vec4_per_lane];
-            float kv_shard = 0.0f;
-#pragma unroll
-            for (int r = 0; r < vec4_per_lane; r++) {
-                const float4 gv = g_t4[r * lanes_per_col + lane_in_col];
-                g_reg[r] = make_float4(expf(gv.x), expf(gv.y), expf(gv.z), expf(gv.w));
-                kv_shard += g_reg[r].x * s_shard[r].x * k_reg[r].x
-                          + g_reg[r].y * s_shard[r].y * k_reg[r].y
-                          + g_reg[r].z * s_shard[r].z * k_reg[r].z
-                          + g_reg[r].w * s_shard[r].w * k_reg[r].w;
-            }
-
-            float kv_col = warp_reduce_sum<lanes_per_col>(kv_shard);
-
-            // delta[col] = (v[col] - kv[col]) * beta
-            float delta_col = (ggml_cuda_cast<float>(v_t[col]) - kv_col) * beta_val;
-
-            // fused: S[i][col] = g[i] * S[i][col] + k[i] * delta[col]
-            // attn[col] = (S^T @ q)[col] = sum_i S[i][col] * q[i]
-            float4 q_reg[vec4_per_lane];
-            gdn_load_row_f4<T, vec4_per_lane, lanes_per_col, aligned_qk>(q_t, lane_in_col, q_reg);
-
-            float attn_partial = 0.0f;
-#pragma unroll
-            for (int r = 0; r < vec4_per_lane; r++) {
-                s_shard[r].x = g_reg[r].x * s_shard[r].x + k_reg[r].x * delta_col;
-                s_shard[r].y = g_reg[r].y * s_shard[r].y + k_reg[r].y * delta_col;
-                s_shard[r].z = g_reg[r].z * s_shard[r].z + k_reg[r].z * delta_col;
-                s_shard[r].w = g_reg[r].w * s_shard[r].w + k_reg[r].w * delta_col;
-                attn_partial += s_shard[r].x * q_reg[r].x + s_shard[r].y * q_reg[r].y
-                              + s_shard[r].z * q_reg[r].z + s_shard[r].w * q_reg[r].w;
-            }
-
-            float attn_col = warp_reduce_sum<lanes_per_col, true>(attn_partial);
-
-            if (lane_in_col == 0) {
-                attn_data[col] = attn_col * scale;
-            }
-        }
-
-        attn_data += S_v * H;
-
-        if constexpr (keep_rs_t) {
-            // snapshot slot mapping: slot 0 = most recent state, slot s = s tokens back.
-            // When n_tokens < K only slots 0..n_tokens-1 are written; older slots are caller-owned.
-            const int target_slot = (int) n_tokens - 1 - t;
-            if (target_slot >= 0 && target_slot < K) {
-                float4 * curr_state4 = (float4 *) (state + target_slot * state_slot_stride + col * S_k);
-#pragma unroll
-                for (int r = 0; r < vec4_per_lane; r++) {
-                    curr_state4[r * lanes_per_col + lane_in_col] = s_shard[r];
-                }
-            }
-        }
-    }
-}
-
 // T: type of q, k and v
 // prologue: q and k are the raw rows, beta the logits and g the alpha of the gate (see ggml_cuda_gated_delta_net_prologue)
-template <typename T, int S_k, int S_v, bool KDA, bool keep_rs_t, bool replay = false, int cols_per_warp = gdn_cols_per_warp, bool prologue = false>
-__global__ void __launch_bounds__((ggml_cuda_get_physical_warp_size() < S_k ? ggml_cuda_get_physical_warp_size() : S_k) * 4, 2)
+template <typename T, int S_v, bool KDA, bool keep_rs_t, bool replay = false, int cols_per_warp = gdn_cols_per_warp, bool prologue = false>
+__global__ void __launch_bounds__((ggml_cuda_get_physical_warp_size() < S_v ? ggml_cuda_get_physical_warp_size() : S_v) * 4, 2)
 gated_delta_net_cuda(const T *     q,
                                      const T *     k,
                                      const T *     v,
@@ -329,19 +179,17 @@ gated_delta_net_cuda(const T *     q,
                                      int64_t       state_slot_stride,
                                      int           K,
                                      const gdn_replay_args rep) {
-    static_assert(!prologue || (!KDA && !keep_rs_t && S_k == 128 && S_v == 128), "the prologue is for S_k/S_v 128 without KDA");
+    static_assert(!prologue || (!KDA && !keep_rs_t && S_v == 128), "the prologue is for S_v 128 without KDA");
     const uint32_t h_idx    = blockIdx.x;
     const uint32_t sequence = blockIdx.y;
 
-    constexpr int warp_size = ggml_cuda_get_physical_warp_size() < S_k ? ggml_cuda_get_physical_warp_size() : S_k;
-    static_assert(S_k % warp_size == 0, "S_k must be a multiple of warp_size");
+    constexpr int warp_size = ggml_cuda_get_physical_warp_size() < S_v ? ggml_cuda_get_physical_warp_size() : S_v;
+    static_assert(S_v % warp_size == 0, "S_v must be a multiple of warp_size");
     // the warp is split into cols_per_warp segments of lanes_per_col lanes; each segment owns
     // one state column and reduces within itself
     constexpr int lanes_per_col = warp_size / cols_per_warp;
-    constexpr int rows_per_lane = S_k / lanes_per_col;
-    constexpr int vec4_per_lane = rows_per_lane / 4;
-    static_assert(S_k % lanes_per_col == 0, "S_k must be a multiple of lanes_per_col");
-    static_assert(rows_per_lane % 4 == 0, "rows_per_lane must be a multiple of 4");
+    constexpr int rows_per_lane = S_v / lanes_per_col;
+    static_assert(S_v % lanes_per_col == 0, "S_v must be a multiple of lanes_per_col");
 
     const int lane        = threadIdx.x;
     const int col_in_warp = lane / lanes_per_col;              // column slot within the warp
@@ -353,26 +201,22 @@ gated_delta_net_cuda(const T *     q,
 
     float *       attn_data        = dst;
 
-    // input state holds s0 only: [S_v, S_v, H, n_seqs] - seq stride is D = H * S_v * S_v.
-    // output state layout (per-slot D * n_seqs) - same per-(seq,head) offset as before.
-    const int64_t state_in_offset      = sequence * H * S_k * S_v + h_idx * S_k * S_v;
-    const int64_t state_out_offset     = (sequence * H + h_idx) * S_k * S_v;
+    // input state holds s0 only: [S_v, S_v, H, n_seqs] — seq stride is D = H * S_v * S_v.
+    // output state layout (per-slot D * n_seqs) — same per-(seq,head) offset as before.
+    const int64_t state_in_offset      = sequence * H * S_v * S_v + h_idx * S_v * S_v;
+    const int64_t state_out_offset     = (sequence * H + h_idx) * S_v * S_v;
     state += state_out_offset;
-    curr_state += state_in_offset + col * S_k;
+    curr_state += state_in_offset + col * S_v;
     attn_data += (sequence * n_tokens * H + h_idx) * S_v;
 
-    // state tensors and contiguous KDA g rows are 16-byte aligned in ggml-cuda (S_v is a multiple of 16);
-    // q, k, and replay buffers may have non-multiple-of-4 strides (e.g. padded views)
-    const bool qk_aligned4 = ((sq1 | sq2 | sq3) & 3) == 0
-        && (((uintptr_t) q | (uintptr_t) k) & (sizeof(T) * 4 - 1)) == 0;
-
-    float4        s_shard[vec4_per_lane];
+    float         s_shard[rows_per_lane];
     // state is stored transposed: M[col][i] = S[i][col], row col is contiguous
 
     ggml_cuda_pdl_sync();
 #pragma unroll
-    for (int r = 0; r < vec4_per_lane; r++) {
-        s_shard[r] = ((const float4 *) curr_state)[r * lanes_per_col + lane_in_col];
+    for (int r = 0; r < rows_per_lane; r++) {
+        const int i = r * lanes_per_col + lane_in_col;
+        s_shard[r]  = curr_state[i];
     }
 
     if constexpr (replay) {
@@ -380,101 +224,203 @@ gated_delta_net_cuda(const T *     q,
         const float * pk  = rep.pk  + sequence * rep.sk3 + iq1   * rep.sk1;
         const float * pv  = rep.pv  + sequence * rep.sv3 + h_idx * rep.sv1;
         const float * pgb = rep.pgb + sequence * rep.sg3 + h_idx * rep.sg1;
-        const bool pk_aligned4  = ((rep.sk1 | rep.sk2 | rep.sk3) & 3) == 0 && ((uintptr_t) rep.pk & 15) == 0;
-        const bool pgb_aligned4 = !KDA || (((rep.sg1 | rep.sg2 | rep.sg3) & 3) == 0 && ((uintptr_t) rep.pgb & 15) == 0);
-        const bool rep_aligned4 = pk_aligned4 && pgb_aligned4;
 
-        auto run_replay = [&](auto aligned_tag) {
-            constexpr bool rep_vec = decltype(aligned_tag)::value;
-            for (int t = 0; t < n_r; t++) {
-                const float * k_t      = pk + t * rep.sk2;
-                const float   v_col    = pv[t * rep.sv2 + col];
-                const float * g_t      = pgb + t * rep.sg2;
-                const float   beta_val = pgb[(rep.n_pend + t) * rep.sg2];
+        for (int t = 0; t < n_r; t++) {
+            const float * k_t      = pk + t * rep.sk2;
+            const float   v_col    = pv[t * rep.sv2 + col];
+            const float * g_t      = pgb + t * rep.sg2;
+            const float   beta_val = pgb[(rep.n_pend + t) * rep.sg2];
 
-                float4 k_reg[vec4_per_lane];
-                gdn_load_row_f4<float, vec4_per_lane, lanes_per_col, rep_vec>(k_t, lane_in_col, k_reg);
-
-                if constexpr (!KDA) {
-                    const float g_val = expf(g_t[0]);
-                    float kv_shard = 0.0f;
+            float k_reg[rows_per_lane];
 #pragma unroll
-                    for (int r = 0; r < vec4_per_lane; r++) {
-                        kv_shard += s_shard[r].x * k_reg[r].x + s_shard[r].y * k_reg[r].y
-                                  + s_shard[r].z * k_reg[r].z + s_shard[r].w * k_reg[r].w;
-                    }
-                    const float kv_col    = warp_reduce_sum<lanes_per_col>(kv_shard);
-                    const float delta_col = (v_col - g_val * kv_col) * beta_val;
-#pragma unroll
-                    for (int r = 0; r < vec4_per_lane; r++) {
-                        s_shard[r].x = g_val * s_shard[r].x + k_reg[r].x * delta_col;
-                        s_shard[r].y = g_val * s_shard[r].y + k_reg[r].y * delta_col;
-                        s_shard[r].z = g_val * s_shard[r].z + k_reg[r].z * delta_col;
-                        s_shard[r].w = g_val * s_shard[r].w + k_reg[r].w * delta_col;
-                    }
-                } else {
-                    float4 g_raw[vec4_per_lane];
-                    gdn_load_row_f4<float, vec4_per_lane, lanes_per_col, rep_vec>(g_t, lane_in_col, g_raw);
-                    float4 g_reg[vec4_per_lane];
-                    float kv_shard = 0.0f;
-#pragma unroll
-                    for (int r = 0; r < vec4_per_lane; r++) {
-                        g_reg[r] = make_float4(expf(g_raw[r].x), expf(g_raw[r].y), expf(g_raw[r].z), expf(g_raw[r].w));
-                        kv_shard += g_reg[r].x * s_shard[r].x * k_reg[r].x
-                                  + g_reg[r].y * s_shard[r].y * k_reg[r].y
-                                  + g_reg[r].z * s_shard[r].z * k_reg[r].z
-                                  + g_reg[r].w * s_shard[r].w * k_reg[r].w;
-                    }
-                    const float kv_col    = warp_reduce_sum<lanes_per_col>(kv_shard);
-                    const float delta_col = (v_col - kv_col) * beta_val;
-#pragma unroll
-                    for (int r = 0; r < vec4_per_lane; r++) {
-                        s_shard[r].x = g_reg[r].x * s_shard[r].x + k_reg[r].x * delta_col;
-                        s_shard[r].y = g_reg[r].y * s_shard[r].y + k_reg[r].y * delta_col;
-                        s_shard[r].z = g_reg[r].z * s_shard[r].z + k_reg[r].z * delta_col;
-                        s_shard[r].w = g_reg[r].w * s_shard[r].w + k_reg[r].w * delta_col;
-                    }
-                }
+            for (int r = 0; r < rows_per_lane; r++) {
+                k_reg[r] = k_t[r * lanes_per_col + lane_in_col];
             }
-        };
 
-        if (rep_aligned4) {
-            run_replay(std::true_type{});
-        } else {
-            run_replay(std::false_type{});
+            float g_reg[rows_per_lane];
+#pragma unroll
+            for (int r = 0; r < rows_per_lane; r++) {
+                g_reg[r] = expf(KDA ? g_t[r * lanes_per_col + lane_in_col] : g_t[0]);
+            }
+
+            // same update as below, without the attention output
+            float kv_shard = 0.0f;
+#pragma unroll
+            for (int r = 0; r < rows_per_lane; r++) {
+                kv_shard += (KDA ? g_reg[r] : 1.0f) * s_shard[r] * k_reg[r];
+            }
+            const float kv_col    = warp_reduce_sum<lanes_per_col>(kv_shard);
+            const float delta_col = (v_col - (KDA ? 1.0f : g_reg[0]) * kv_col) * beta_val;
+
+#pragma unroll
+            for (int r = 0; r < rows_per_lane; r++) {
+                s_shard[r] = g_reg[r] * s_shard[r] + k_reg[r] * delta_col;
+            }
         }
 
         if (rep.keep) {
-            float4 * state_col4 = (float4 *) (state + col * S_k);
 #pragma unroll
-            for (int r = 0; r < vec4_per_lane; r++) {
-                state_col4[r * lanes_per_col + lane_in_col] = s_shard[r];
+            for (int r = 0; r < rows_per_lane; r++) {
+                state[col * S_v + r * lanes_per_col + lane_in_col] = s_shard[r];
             }
         }
     }
 
-    if (qk_aligned4) {
-        gdn_token_loop<T, S_k, S_v, KDA, keep_rs_t, replay, cols_per_warp, prologue, true, vec4_per_lane, lanes_per_col>(
-            q, k, v, g, beta, attn_data, state, s_shard, H, n_tokens,
-            sq1, sq2, sq3, sv1, sv2, sv3, sb1, sb2, sb3,
-            h_idx, sequence, iq1, iq3, lane, col_in_warp, lane_in_col, col,
-            neqk1_magic, scale, state_slot_stride, K, rep);
-    } else {
-        gdn_token_loop<T, S_k, S_v, KDA, keep_rs_t, replay, cols_per_warp, prologue, false, vec4_per_lane, lanes_per_col>(
-            q, k, v, g, beta, attn_data, state, s_shard, H, n_tokens,
-            sq1, sq2, sq3, sv1, sv2, sv3, sb1, sb2, sb3,
-            h_idx, sequence, iq1, iq3, lane, col_in_warp, lane_in_col, col,
-            neqk1_magic, scale, state_slot_stride, K, rep);
+    for (int t = 0; t < n_tokens; t++) {
+        const T * q_t = q + iq3 * sq3 + t * sq2 + iq1 * sq1;
+        const T * k_t = k + iq3 * sq3 + t * sq2 + iq1 * sq1;
+        const T * v_t = v + sequence * sv3 + t * sv2 + h_idx * sv1;
+
+        const int64_t gb_offset = sequence * sb3 + t * sb2 + h_idx * sb1;
+        const float * beta_t = beta + gb_offset;
+        const float * g_t    = g    + gb_offset * (KDA ? S_v : 1);
+
+        float beta_val = *beta_t;
+
+        // Cache k and q in registers
+        float k_reg[rows_per_lane];
+        float q_reg[rows_per_lane];
+#pragma unroll
+        for (int r = 0; r < rows_per_lane; r++) {
+            const int i = r * lanes_per_col + lane_in_col;
+            k_reg[r] = ggml_cuda_cast<float>(k_t[i]);
+            q_reg[r] = ggml_cuda_cast<float>(q_t[i]);
+        }
+
+        [[maybe_unused]] float g_log = 0.0f;
+        if constexpr (!KDA) {
+            g_log = *g_t;
+        }
+
+        if constexpr (prologue) {
+            // each step rounds as the op it stands for, to T
+            const auto round_t = [](const float x) { return ggml_cuda_cast<float>(ggml_cuda_cast<T>(x)); };
+            const float scale_k = gdn_rms_norm_scale(k_t, lane, rep.eps);
+            const float scale_q = gdn_rms_norm_scale(q_t, lane, rep.eps);
+#pragma unroll
+            for (int r = 0; r < rows_per_lane; r++) {
+                k_reg[r] = round_t(scale_k * k_reg[r]);
+                k_reg[r] = round_t(k_reg[r] * rep.qk_scale);
+                q_reg[r] = round_t(scale_q * q_reg[r]);
+                q_reg[r] = round_t(q_reg[r] * rep.qk_scale);
+            }
+
+            beta_val = 1.0f / (1.0f + expf(-beta_val));
+
+            const float alpha = g_log + rep.dt[h_idx];
+            g_log = ((alpha > 20.0f) ? alpha : log1pf(expf(alpha))) * rep.a[h_idx];
+        }
+
+        if constexpr (replay && !KDA) {
+            if (rep.st[0] != nullptr) {
+                // keep the inputs of this token pending: one CTA per k head writes k, each column its v
+                const bool first = blockIdx.z == 0 && threadIdx.y == 0 && col_in_warp == 0;
+                if (first && h_idx < neqk1_magic.z) {
+                    float * dk = rep.st[0] + sequence * rep.st3[0] + t * rep.st2[0] + h_idx * S_v;
+#pragma unroll
+                    for (int r = 0; r < rows_per_lane; r++) {
+                        dk[r * lanes_per_col + lane_in_col] = k_reg[r];
+                    }
+                }
+                if (lane_in_col == 0) {
+                    rep.st[1][sequence * rep.st3[1] + t * rep.st2[1] + h_idx * S_v + col] = ggml_cuda_cast<float>(v_t[col]);
+                }
+                if (first && lane_in_col == 0) {
+                    rep.st[2][sequence * rep.st3[2] + t * rep.st2[2] + h_idx] = g_log;
+                    rep.st[3][sequence * rep.st3[3] + t * rep.st2[3] + h_idx] = beta_val;
+                }
+            }
+        }
+
+        if constexpr (!KDA) {
+            const float g_val = expf(g_log);
+
+            // kv[col] = (S^T @ k)[col] = sum_i S[i][col] * k[i]
+            float kv_shard = 0.0f;
+#pragma unroll
+            for (int r = 0; r < rows_per_lane; r++) {
+                kv_shard += s_shard[r] * k_reg[r];
+            }
+            float kv_col = warp_reduce_sum<lanes_per_col>(kv_shard);
+
+            // delta[col] = (v[col] - g * kv[col]) * beta
+            float delta_col = (ggml_cuda_cast<float>(v_t[col]) - g_val * kv_col) * beta_val;
+
+            // fused: S[i][col] = g * S[i][col] + k[i] * delta[col]
+            // attn[col] = (S^T @ q)[col] = sum_i S[i][col] * q[i]
+            float attn_partial = 0.0f;
+#pragma unroll
+            for (int r = 0; r < rows_per_lane; r++) {
+                s_shard[r]  = g_val * s_shard[r] + k_reg[r] * delta_col;
+                attn_partial += s_shard[r] * q_reg[r];
+            }
+
+            float attn_col = warp_reduce_sum<lanes_per_col, true>(attn_partial);
+
+            if (lane_in_col == 0) {
+                attn_data[col] = attn_col * scale;
+            }
+        } else {
+            // same arithmetic as the replay loop, so that a replayed state matches bit for bit
+            float g_reg[rows_per_lane];
+#pragma unroll
+            for (int r = 0; r < rows_per_lane; r++) {
+                g_reg[r] = expf(g_t[r * lanes_per_col + lane_in_col]);
+            }
+
+            // kv[col] = sum_i g[i] * S[i][col] * k[i]
+            float kv_shard = 0.0f;
+#pragma unroll
+            for (int r = 0; r < rows_per_lane; r++) {
+                kv_shard += g_reg[r] * s_shard[r] * k_reg[r];
+            }
+
+            float kv_col = warp_reduce_sum<lanes_per_col>(kv_shard);
+
+            // delta[col] = (v[col] - kv[col]) * beta
+            float delta_col = (ggml_cuda_cast<float>(v_t[col]) - kv_col) * beta_val;
+
+            // fused: S[i][col] = g[i] * S[i][col] + k[i] * delta[col]
+            // attn[col] = (S^T @ q)[col] = sum_i S[i][col] * q[i]
+            float attn_partial = 0.0f;
+#pragma unroll
+            for (int r = 0; r < rows_per_lane; r++) {
+                s_shard[r]  = g_reg[r] * s_shard[r] + k_reg[r] * delta_col;
+                attn_partial += s_shard[r] * q_reg[r];
+            }
+
+            float attn_col = warp_reduce_sum<lanes_per_col, true>(attn_partial);
+
+            if (lane_in_col == 0) {
+                attn_data[col] = attn_col * scale;
+            }
+        }
+
+        attn_data += S_v * H;
+
+        if constexpr (keep_rs_t) {
+            // snapshot slot mapping: slot 0 = most recent state, slot s = s tokens back.
+            // When n_tokens < K only slots 0..n_tokens-1 are written; older slots are caller-owned.
+            const int target_slot = (int) n_tokens - 1 - t;
+            if (target_slot >= 0 && target_slot < K) {
+                float * curr_state = state + target_slot * state_slot_stride;
+#pragma unroll
+                for (int r = 0; r < rows_per_lane; r++) {
+                    const int i = r * lanes_per_col + lane_in_col;
+                    curr_state[col * S_v + i] = s_shard[r];
+                }
+            }
+        }
     }
 
     if constexpr (!keep_rs_t) {
         if (replay && rep.keep) {
             return;
         }
-        float4 * state_col4 = (float4 *) (state + col * S_k);
 #pragma unroll
-        for (int r = 0; r < vec4_per_lane; r++) {
-            state_col4[r * lanes_per_col + lane_in_col] = s_shard[r];
+        for (int r = 0; r < rows_per_lane; r++) {
+            const int i          = r * lanes_per_col + lane_in_col;
+            state[col * S_v + i] = s_shard[r];
         }
     }
 }
@@ -484,7 +430,7 @@ static void launch_gated_delta_net(
         const T *     q_d, const T *     k_d, const T *     v_d,
         const float * g_d, const float * b_d, const float * s_d,
         float * dst_d, float * state_d,
-        int64_t S_k,   int64_t S_v, int64_t H, int64_t n_tokens, int64_t n_seqs,
+        int64_t S_v,   int64_t H, int64_t n_tokens, int64_t n_seqs,
         int64_t sq1,   int64_t sq2, int64_t sq3,
         int64_t sv1,   int64_t sv2, int64_t sv3,
         int64_t sb1,   int64_t sb2, int64_t sb3,
@@ -502,26 +448,16 @@ static void launch_gated_delta_net(
     }
     // one CTA covers cols_per_warp*num_warps columns (see the kernel)
     dim3      grid_dims(H, n_seqs, (S_v + cols_per_warp * num_warps - 1) / (cols_per_warp * num_warps));
-    dim3      block_dims(warp_size <= S_k ? warp_size : S_k, num_warps, 1);
+    dim3      block_dims(warp_size <= S_v ? warp_size : S_v, num_warps, 1);
 
     const uint3 neqk1_magic = init_fastdiv_values(neqk1);
     const uint3 rq3_magic   = init_fastdiv_values(rq3);
 
     const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(grid_dims, block_dims, 0, stream);
-    if (S_k != S_v) {
-        GGML_ASSERT(S_k == 64 && S_v == 32 && !KDA && !prologue);
-        if constexpr (!KDA) {
-            ggml_cuda_kernel_launch(gated_delta_net_cuda<T, 64, 32, false, keep_rs_t, replay>, launch_params,
-                q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H,
-                n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
-                sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, rep);
-        }
-        return;
-    }
     if constexpr (!KDA && !keep_rs_t) {
         if (prologue) {
-            GGML_ASSERT(S_k == 128 && S_v == 128);
-            ggml_cuda_kernel_launch(gated_delta_net_cuda<T, 128, 128, false, false, replay, gdn_cols_per_warp, true>, launch_params,
+            GGML_ASSERT(S_v == 128);
+            ggml_cuda_kernel_launch(gated_delta_net_cuda<T, 128, false, false, replay, gdn_cols_per_warp, true>, launch_params,
                 q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H,
                 n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
                 sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, rep);
@@ -531,26 +467,26 @@ static void launch_gated_delta_net(
     GGML_ASSERT(!prologue);
     switch (S_v) {
         case 16:
-            ggml_cuda_kernel_launch(gated_delta_net_cuda<T, 16, 16, KDA, keep_rs_t, replay>, launch_params,
+            ggml_cuda_kernel_launch(gated_delta_net_cuda<T, 16, KDA, keep_rs_t, replay>, launch_params,
                 q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H,
                 n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
                 sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, rep);
             break;
         case 32:
-            ggml_cuda_kernel_launch(gated_delta_net_cuda<T, 32, 32, KDA, keep_rs_t, replay>, launch_params,
+            ggml_cuda_kernel_launch(gated_delta_net_cuda<T, 32, KDA, keep_rs_t, replay>, launch_params,
                 q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H,
                 n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
                 sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, rep);
             break;
         case 64: {
-            ggml_cuda_kernel_launch(gated_delta_net_cuda<T, 64, 64, KDA, keep_rs_t, replay>, launch_params,
+            ggml_cuda_kernel_launch(gated_delta_net_cuda<T, 64, KDA, keep_rs_t, replay>, launch_params,
                 q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H,
                 n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
                 sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, rep);
             break;
         }
         case 128: {
-            ggml_cuda_kernel_launch(gated_delta_net_cuda<T, 128, 128, KDA, keep_rs_t, replay>, launch_params,
+            ggml_cuda_kernel_launch(gated_delta_net_cuda<T, 128, KDA, keep_rs_t, replay>, launch_params,
                 q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H,
                 n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
                 sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, rep);
@@ -600,9 +536,34 @@ static ggml_cuda_gdn_mma_args<T> ggml_cuda_gdn_mma_args_from_tensor(const ggml_t
     };
 }
 
+// The prologue variant recomputes the q/k norms and the gates in every CTA. Where a ubatch has no MMA path
+// (HIP, and NVIDIA archs or shapes the MMA schedule does not cover) that costs more than the separate
+// kernels it replaces once the ubatch has more than a few tokens, so it is limited to small ubatches.
+// GGML_CUDA_GDN_PROLOGUE_MAX_TOKENS overrides the limit (-1 = no limit) and
+// GGML_CUDA_DISABLE_GDN_PROLOGUE_FUSION=1 turns the fusion off.
+static bool ggml_cuda_gdn_prologue_disabled() {
+    static const bool disabled = [] {
+        const char * e = getenv("GGML_CUDA_DISABLE_GDN_PROLOGUE_FUSION");
+        return e != nullptr && atoi(e) != 0;
+    }();
+    return disabled;
+}
+
+static int64_t ggml_cuda_gdn_prologue_max_tokens() {
+    static const int64_t max_tokens = [] {
+        const char * e = getenv("GGML_CUDA_GDN_PROLOGUE_MAX_TOKENS");
+        return e != nullptr ? (int64_t) atoll(e) : (int64_t) GDN_PROLOGUE_MAX_TOKENS;
+    }();
+    return max_tokens;
+}
+
 bool ggml_cuda_gated_delta_net_prologue_supported(int device, const ggml_tensor * dst, const ggml_cuda_gated_delta_net_fused_cache & cache) {
     const ggml_tensor * v = dst->src[2];
-    if (dst->src[0]->ne[0] != 128 || v->ne[0] != 128 || dst->src[3]->ne[0] != 1 || ggml_get_op_params_i32(dst, 0) > 1) {
+    const int64_t max_tokens = ggml_cuda_gdn_prologue_max_tokens();
+    if (ggml_cuda_gdn_prologue_disabled() || (max_tokens >= 0 && v->ne[2] > max_tokens)) {
+        return false;
+    }
+    if (v->ne[0] != 128 || dst->src[3]->ne[0] != 1 || ggml_get_op_params_i32(dst, 0) > 1) {
         return false;
     }
     if (dst->src[6] != nullptr) {
@@ -641,13 +602,12 @@ static void ggml_cuda_op_gated_delta_net_t(
     GGML_TENSOR_LOCALS(size_t,  nbv, src_v, nb);
     GGML_TENSOR_LOCALS(size_t,  nbb, src_beta, nb);
 
-    const int64_t S_k      = neq0;
     const int64_t S_v      = nev0;
     const int64_t H        = nev1;
     const int64_t n_tokens = nev2;
     const int64_t n_seqs   = nev3;
 
-    const bool kda = (src_g->ne[0] == S_k);
+    const bool kda = (src_g->ne[0] == S_v);
 
     GGML_ASSERT(neq1 == nek1);
     const int64_t neqk1 = neq1;
@@ -689,17 +649,17 @@ static void ggml_cuda_op_gated_delta_net_t(
     const int64_t sb2 = pro ? pro->sb2 : nbb2 / sizeof(float);
     const int64_t sb3 = pro ? pro->sb3 : nbb3 / sizeof(float);
 
-    const float scale = 1.0f / sqrtf((float) S_k);
+    const float scale = 1.0f / sqrtf((float) S_v);
 
     cudaStream_t stream = ctx.stream();
 
-    // K (snapshot slot count) is an op param; state holds s0 only [S_k, S_v, H, n_seqs].
+    // K (snapshot slot count) is an op param; state holds s0 only [S_v, S_v, H, n_seqs].
     const int K = ggml_get_op_params_i32(dst, 0);
     const bool keep_rs = K > 1;
 
     // recurrent state -> gdn_out tail (after attention scores), or the cache when fusing
     float * state_d           = dst_d + S_v * H * n_tokens * n_seqs;
-    int64_t state_slot_stride = S_k * S_v * H * n_seqs;
+    int64_t state_slot_stride = S_v * S_v * H * n_seqs;
     if (cache != nullptr) {
         state_d           = cache->data;
         state_slot_stride = cache->slot_stride;
@@ -739,7 +699,7 @@ static void ggml_cuda_op_gated_delta_net_t(
 
 #define GDN_LAUNCH_N(KDA, KEEP, REPLAY, N_TOKENS, REP) \
     launch_gated_delta_net<T, KDA, KEEP, REPLAY>(q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, \
-        S_k, S_v, H, N_TOKENS, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3, \
+        S_v, H, N_TOKENS, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3, \
         sb1, sb2, sb3, neqk1, rq3, scale, state_slot_stride, K, REP, stream)
 #define GDN_LAUNCH(KDA, KEEP, REPLAY) GDN_LAUNCH_N(KDA, KEEP, REPLAY, n_tokens, rep)
 
@@ -751,11 +711,11 @@ static void ggml_cuda_op_gated_delta_net_t(
         rep.a        = pro->a;
         if (src_pend) {
             launch_gated_delta_net<T, false, false, true>(q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d,
-                S_k, S_v, H, n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
+                S_v, H, n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
                 sb1, sb2, sb3, neqk1, rq3, scale, state_slot_stride, K, rep, stream, /*prologue =*/ true);
         } else {
             launch_gated_delta_net<T, false, false, false>(q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d,
-                S_k, S_v, H, n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
+                S_v, H, n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
                 sb1, sb2, sb3, neqk1, rq3, scale, state_slot_stride, K, rep, stream, /*prologue =*/ true);
         }
         return;
@@ -764,6 +724,13 @@ static void ggml_cuda_op_gated_delta_net_t(
     if (!src_pend) {
         ggml_cuda_gdn_mma_args<T> args = ggml_cuda_gdn_mma_args_from_tensor<T>(dst);
         args.state_out = state_d;
+#ifdef GGML_USE_HIP
+        if constexpr (std::is_same_v<T, float>) {
+            if (ggml_cuda_gdn_rdna4_launch(ctx, args)) {
+                return;
+            }
+        }
+#endif // GGML_USE_HIP
         if (ggml_cuda_gdn_mma_launch(ctx.device, args, stream)) {
             return;
         }
@@ -773,6 +740,17 @@ static void ggml_cuda_op_gated_delta_net_t(
         ggml_cuda_gdn_mma_args<T> args = ggml_cuda_gdn_mma_args_from_tensor<T>(dst);
         args.state     = state_d;
         args.state_out = state_d;
+#ifdef GGML_USE_HIP
+        if constexpr (std::is_same_v<T, float>) {
+            if (ggml_cuda_gdn_rdna4_supported(ctx.device, args)) {
+                gdn_replay_args rep_only = rep;
+                rep_only.keep = true;
+                GDN_LAUNCH_N(false, false, true, 0, rep_only);
+                ggml_cuda_gdn_rdna4_launch(ctx, args);
+                return;
+            }
+        }
+#endif // GGML_USE_HIP
         if (ggml_cuda_gdn_mma_supported(ctx.device, args)) {
             gdn_replay_args rep_only = rep;
             rep_only.keep = true;
@@ -781,6 +759,38 @@ static void ggml_cuda_op_gated_delta_net_t(
             return;
         }
     }
+
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && CUDART_VERSION >= 11000
+    // Nano GDP expands one token to three GDN updates. Keep the ordinary
+    // layout and produce every output, even for non-padded inputs.
+    if (H == 24 && neqk1 == 24 && n_tokens >= 192 && n_tokens <= INT_MAX/(24*128) &&
+            S_v == 128 && neq0 == 128 && n_seqs == 1 && !kda && K == 1 && !rep.keep && !rep.st[0] &&
+            gdn_prefill_24_enabled() && ggml_cuda_info().devices[ctx.device].cc == GGML_CUDA_CC_BLACKWELL &&
+            cp_async_available(ggml_cuda_info().devices[ctx.device].cc) &&
+            src_q->type == GGML_TYPE_F32 && src_k->type == GGML_TYPE_F32 && src_v->type == GGML_TYPE_F32 &&
+            ggml_are_same_shape(src_q, src_v) && ggml_are_same_shape(src_k, src_v) &&
+            ggml_are_same_shape(src_g, src_beta) && src_g->ne[1] == H && src_g->ne[2] == n_tokens &&
+            ggml_is_contiguous(src_q) && ggml_is_contiguous(src_k) && ggml_is_contiguous(src_v) &&
+            (((uintptr_t) v_d | (uintptr_t) g_d | (uintptr_t) b_d) & 3) == 0 &&
+            (((uintptr_t) q_d | (uintptr_t) k_d) & 15) == 0) {
+        // As for the MMA path, commit pending updates first on this stream.
+        if (src_pend) {
+            gdn_replay_args rep_only = rep;
+            rep_only.keep = true;
+            GDN_LAUNCH_N(false, false, true, 0, rep_only);
+        }
+        ggml_cuda_kernel_launch(gdn_prefill_24, ggml_cuda_kernel_launch_params(dim3(24, 16), dim3(64), 0, stream),
+            (const float *) q_d, (const float *) k_d, (const float *) v_d, g_d, b_d,
+            src_pend ? (const float *) state_d : s_d, dst_d, state_d, (int) n_tokens, scale);
+        static std::atomic<unsigned> calls { 0 };
+        const unsigned count = ++calls;
+        if ((count & (count - 1)) == 0) {
+            GGML_LOG_INFO("%s: GGML_CUDA_GDN_PREFILL_24=1 launch %u, %d updates, replay %d\n",
+                    __func__, count, (int) n_tokens, int(src_pend != nullptr));
+        }
+        return;
+    }
+#endif
 
     if (kda) {
         if (keep_rs) {

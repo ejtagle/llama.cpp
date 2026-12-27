@@ -1,6 +1,7 @@
 #include "ggml-metal.h"
 
 #include "ggml-impl.h"
+#include "ggml-fa-hot.h"
 #include "ggml-backend-impl.h"
 
 #include "ggml-metal-device.h"
@@ -294,6 +295,7 @@ static size_t ggml_backend_metal_buffer_type_get_alloc_size(ggml_backend_buffer_
                 res += ggml_metal_op_mul_mat_id_extra_ids(tensor);
             } break;
         case GGML_OP_FLASH_ATTN_EXT:
+        case GGML_OP_FLASH_ATTN_EXT_BANDED:
             {
                 res += ggml_metal_op_flash_attn_ext_extra_pad(tensor);
                 res += ggml_metal_op_flash_attn_ext_extra_blk(tensor);
@@ -647,6 +649,13 @@ static void ggml_backend_metal_graph_optimize(ggml_backend_t backend, ggml_cgrap
     // keep the MoE weighted-reduction inputs alive until the fused output so the
     // allocator cannot reuse them while the fused kernel is still reading them
     ggml_metal_fusion_add_alloc_deps(params->user_data, params->add_alloc_dep, cgraph);
+
+    // the fused kernels read and write all of a pattern's tensors at once: a node computed in place over a view parent can make a fused
+    // output alias another fused tensor, and the fusion is then declined (e.g. the gated delta net decode step), so keep the allocator
+    // from doing that in the Metal compute buffer (GGML_ALLOC_VIEW_REUSE=1 turns it back on)
+    if (params->disable_view_parent_reuse) {
+        params->disable_view_parent_reuse(params->user_data);
+    }
 
     ggml_metal_t ctx = (ggml_metal_t)backend->context;
 
@@ -1017,7 +1026,18 @@ static void ggml_backend_metal_fusion_set_enabled(ggml_backend_fusion_t finfo, b
     ggml_metal_fusion_info_set_enabled((struct ggml_metal_fusion_info *) finfo, enabled);
 }
 
+// a K/V cache with a window (ggml-fa-hot.h): small batches read both types in place, larger ones an F16 copy
+static bool ggml_metal_fa_hot_in_place(const ggml_tensor * op) {
+    return op->src[0]->ne[1] < 20 && op->src[0]->ne[0] % 32 == 0 && (!op->src[5] || ggml_flash_attn_ext_get_hot(op).block_rows);
+}
+
 static void * ggml_backend_metal_get_proc_address(ggml_backend_reg_t reg, const char * name) {
+    if (strcmp(name, "ggml_backend_fa_hot") == 0) { // ggml-fa-hot.h
+        return (void *)ggml_flash_attn_ext_get_hot;
+    }
+    if (strcmp(name, "ggml_backend_fa_hot_in_place") == 0) {
+        return (void *)ggml_metal_fa_hot_in_place;
+    }
     if (strcmp(name, "ggml_backend_get_features") == 0) {
         return (void *)ggml_backend_metal_get_features;
     }

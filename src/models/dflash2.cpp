@@ -1,16 +1,19 @@
 #include "models.h"
 
-#include "llama-impl.h"
-
 #include <algorithm>
 #include <cstdlib>
 #include <cstring>
 #include <string>
 
+#include "llama-impl.h"
+
+#include <cstdlib>
+#include <cstring>
+
 static bool dflash2_conv_fuse_enabled() {
     static const bool enabled = []() {
         const char * v = std::getenv("LLAMA_DFLASH2_CONV_FUSE");
-        return v == nullptr || std::strcmp(v, "0") != 0;
+        return v != nullptr && v[0] != '\0' && std::strcmp(v, "0") != 0;
     }();
     return enabled;
 }
@@ -111,6 +114,7 @@ ggml_tensor * llama_model_dflash::build_dflash2_conv(
     if (!ggml_is_contiguous(dynamic) || dynamic->ne[1] != n_tokens) {
         dynamic = ggml_cont_2d(ctx0, dynamic, dynamic->ne[0], n_tokens);
     }
+
     if (dflash2_conv_fuse_enabled() &&
             hidden->type == GGML_TYPE_F32 &&
             dynamic->type == GGML_TYPE_F32 &&
@@ -646,7 +650,6 @@ static void build_dflash2_head_and_selector_fast(
     res->t_logits  = nullptr;
     ggml_build_forward_expand(g.gf, packed);
 }
-
 
 llama_model_dflash::graph_dflash2::graph_dflash2(const llm_graph_params & params) : graph_base(params) {
     ASSERT_EMBD_OR_TOKEN(ubatch);

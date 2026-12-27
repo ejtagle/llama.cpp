@@ -259,20 +259,20 @@ extern "C" {
         GGML_TYPE_NVFP4   = 40, // NVFP4 (4 blocks, E4M3 scale)
         GGML_TYPE_Q1_0    = 41,
         GGML_TYPE_Q2_0    = 42,
+        // MXFP8 (E4M3, E8M0 scale), gather-only. Fork-local, top of the reserved range so the
+        // count above the IQ1 types stays put; files written while it was 43 (before upstream
+        // took 43 for F8_E4M3) are told apart by their byte size when read (gguf.cpp).
+        GGML_TYPE_MXFP8   = 63,
+        // IQ1_S's 8-element ternary codebook with a narrower index; see ggml-common.h.
+        // 42..63 stay reserved for upstream (42 is already Q2_0), so fork-local types start
+        // at 64 and a stock build rejects these files instead of misreading them.
+        GGML_TYPE_IQ1_XS   = 64, // 1.4375 bpw, 1024-entry grid
+        GGML_TYPE_IQ1_XXS  = 65, // 1.3125 bpw,  512-entry grid
+        GGML_TYPE_IQ1_XXXS = 66, // 1.1875 bpw,  256-entry grid
         GGML_TYPE_F8_E4M3 = 43,
-        // TurboQuant KV cache types are runtime-only and are never stored in GGUF.
-        // Their ids skip the persisted TurboQuant weight ids (45, 46, 48, 49, 50, 53).
-        GGML_TYPE_TURBO2_0 = 44, // TurboQuant 2-bit KV cache: WHT + 2-bit PolarQuant (runtime-only KV type)
-        GGML_TYPE_TQ3_1S  = 45, // TurboQuant 3-bit weight: WHT-rotated 8-level Lloyd-Max, block_size=32
-        GGML_TYPE_TQ4_1S  = 46, // TurboQuant 4-bit weight: WHT-rotated 16-level Lloyd-Max, block_size=32
-        GGML_TYPE_TURBO3_0 = 47, // TurboQuant 3-bit KV cache: WHT + 3-bit PolarQuant (runtime-only KV type)
-        GGML_TYPE_Q8_CR   = 48, // Q8_0 blocks of a ConvRot-rotated tensor
-        GGML_TYPE_Q5_CR   = 49, // Q5_0 blocks of a ConvRot-rotated tensor
-        GGML_TYPE_Q6_CR   = 50, // Q6_K blocks of a ConvRot-rotated tensor
-        GGML_TYPE_TURBO4_0 = 51, // TurboQuant 4-bit KV cache: WHT + 4-bit PolarQuant (runtime-only KV type)
-        GGML_TYPE_TURBO5_0 = 52, // TurboQuant 5-bit KV cache: WHT + 5-bit PolarQuant (runtime-only KV type)
-        GGML_TYPE_TQ3_4S  = 53, // TQ3_1S indices, 6-bit half-block scales under one fp16 scale, block_size=128
-        GGML_TYPE_TURBO6_0 = 54, // TurboQuant 6-bit KV cache: WHT + 6-bit PolarQuant (runtime-only KV type)
+        GGML_TYPE_Q4_U    = 44, // runtime only: Q4_K blocks with one scale and one min, 134 bytes per 256 values, whole matrices of 16*n rows.
+                                // u4 q - 8 [row/16][block][values 64*j..][8 rows][4]{row, row + 8 (2 x 4 bytes of values 0-15 | 32-47), same for 16-31 | 48-63},
+                                // then {f16 d, f16 dmin} [row/16][block][row%16], then {u8 m, u8 s} [row/16][block][row%16]: w = d*s*q - dmin*m
         GGML_TYPE_PTQ1_0  = 143, // ternary, group 128
         GGML_TYPE_COUNT   = 144,
     };
@@ -286,6 +286,8 @@ extern "C" {
     // the precision parameters are stored as ggml_tensor.op_params to the respective ops
     enum ggml_prec {
         GGML_PREC_UNDEFINED = 0,
+        // true IEEE F32, no TF32/reassociation; ranks below GGML_PREC_F32 so "at least F32" checks accept it
+        GGML_PREC_F32_PEDANTIC = 5,
         GGML_PREC_F32       = 10,
         GGML_PREC_BF16      = 15,
         GGML_PREC_F16       = 20,
@@ -330,10 +332,11 @@ extern "C" {
         GGML_FTYPE_MOSTLY_NVFP4   = 26, // except 1d tensors
         GGML_FTYPE_MOSTLY_Q1_0    = 27, // except 1d tensors
         GGML_FTYPE_MOSTLY_Q2_0    = 28, // except 1d tensors
-        GGML_FTYPE_MOSTLY_Q8_CR   = 29, // except 1d tensors
-        GGML_FTYPE_MOSTLY_Q5_CR   = 30, // except 1d tensors
-        GGML_FTYPE_MOSTLY_Q6_CR   = 31, // except 1d tensors
-        GGML_FTYPE_MOSTLY_F8_E4M3 = 32, // except 1d tensors
+        // 28..39 are reserved for upstream ggml, which is already using 28 for Q2_0.
+        GGML_FTYPE_MOSTLY_IQ1_XS   = 40, // except 1d tensors
+        GGML_FTYPE_MOSTLY_IQ1_XXS  = 41, // except 1d tensors
+        GGML_FTYPE_MOSTLY_IQ1_XXXS = 42, // except 1d tensors
+        GGML_FTYPE_MOSTLY_F8_E4M3 = 29, // except 1d tensors
         GGML_FTYPE_MOSTLY_PTQ1_0  = 129, // except 1d tensors
     };
 
@@ -416,6 +419,7 @@ extern "C" {
         GGML_OP_FILL,
 
         GGML_OP_FLASH_ATTN_EXT,
+        GGML_OP_FLASH_ATTN_EXT_BANDED,
         GGML_OP_FLASH_ATTN_BACK,
         GGML_OP_SSM_CONV,
         GGML_OP_SSM_SCAN,
@@ -428,7 +432,6 @@ extern "C" {
         GGML_OP_RWKV_WKV7,
         GGML_OP_SOLVE_TRI,
         GGML_OP_GATED_DELTA_NET,
-        GGML_OP_TURBO_WHT,
         GGML_OP_LIGHTNING_INDEXER,
         GGML_OP_DSV4_HC_COMB,
         GGML_OP_DSV4_HC_PRE,
@@ -453,6 +456,8 @@ extern "C" {
         GGML_OP_SLEEP,
 
         GGML_OP_SIGMOID_BACK,
+
+        GGML_OP_MOE_CACHE_LOOKUP,
 
         GGML_OP_COUNT,
     };
@@ -932,6 +937,11 @@ extern "C" {
             struct ggml_context * ctx,
             struct ggml_tensor  * a);
 
+    // ARGMAX only: with on, a row that holds a NaN gives -1 instead of a column (CPU and CUDA; off by default)
+    GGML_API void ggml_argmax_set_nan_null(
+            struct ggml_tensor  * argmax,
+            bool                  on);
+
     // count number of equal elements in a and b
     GGML_API struct ggml_tensor * ggml_count_equal(
             struct ggml_context * ctx,
@@ -1393,6 +1403,25 @@ extern "C" {
             struct ggml_tensor  * ids,
             struct ggml_tensor  * scale_as,
             struct ggml_tensor  * scale_b);
+
+    // device-side lookup in a cache of MoE experts (see llama-moe-cache.cpp)
+    // ids:   I32 [n_expert_used, n_tokens], the experts selected in layer il
+    // map:   I32 [n_expert, n_layer], the slot of each expert of each layer, -1 if not cached (updated in place)
+    // state: I32 [8 + 3*n_slots], eviction state of the slots of the cache (updated in place)
+    // banks: the cached experts, [ne0, ne1, n_slots + 1] each (updated in place)
+    //        with a CPU share they have more slots, the zero slots of the misses left to the CPU (not touched here)
+    // host:  device-accessible pointers to the experts of layer il in host memory, with the layout of the banks
+    // the missing experts get a slot (the least recently used one, approximated with a CLOCK) and are copied from host memory
+    // result: I32 [n_expert_used, n_tokens] slots of the selected experts, then the copied experts; ggml_view_2d(ctx, res, n_expert_used, n_tokens, res->nb[1], 0) gives the ids for ggml_mul_mat_id with a bank
+    GGML_API struct ggml_tensor * ggml_moe_cache_lookup(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * ids,
+            struct ggml_tensor  * map,
+            struct ggml_tensor  * state,
+            struct ggml_tensor ** banks,
+            const void         ** host,
+            int                   n_banks,
+            int                   il);
 
     // A: m columns, n rows,
     // B: p columns, n rows,
@@ -2320,6 +2349,47 @@ extern "C" {
             float                 max_bias,
             float                 logit_softcap);
 
+    // flash attention with an additive banded relative-position bias, applied after scale, no dense bias tensor:
+    //   rel_logits: [rel_extent, n_head, n_batch, ne3]; rel_dist = q_idx + (n_kv - n_batch) - kv_idx
+    //   score += rel_logits[rel_dist, head, q_idx, batch] iff 0 <= rel_dist < rel_extent
+    GGML_API struct ggml_tensor * ggml_flash_attn_ext_banded(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * q,
+            struct ggml_tensor  * k,
+            struct ggml_tensor  * v,
+            struct ggml_tensor  * mask,
+            struct ggml_tensor  * rel_logits,
+            float                 scale,
+            int64_t               rel_extent);
+
+    // banded attention over a cache whose cells are not the positions (several sequences, a wrapped ring):
+    //   k_pos: [n_kv,    1 or ne3] I32, position of each K/V cell, negative = no bias
+    //   q_pos: [n_batch, 1 or ne3] I32, position of each query
+    //   rel_dist = q_pos[q_idx] - k_pos[kv_idx] replaces the cell distance; the mask still separates sequences
+    GGML_API void ggml_flash_attn_ext_banded_set_pos(
+            struct ggml_tensor * a,
+            struct ggml_tensor * k_pos,
+            struct ggml_tensor * q_pos);
+
+    // causal banded attention without a mask: a cell is visible to a query iff its distance (the cell distance, or
+    //   q_pos - k_pos with the positions, -1 for an empty cell) is >= 0; the op must have no mask. This is the causal
+    //   mask of one sequence whose cells are its positions, or, with the positions, of a cache that holds one sequence
+    GGML_API void ggml_flash_attn_ext_banded_set_causal(
+            struct ggml_tensor * a,
+            bool                 causal);
+
+    // the positions of a cache of several sequences: row q_seq[q_idx] of k_pos holds the keys of the cells for the
+    //   sequence of query q_idx (the cell position, negative for empty cells and for the cells of other sequences), so
+    //   that the causal attention without a mask is the causal mask of each sequence
+    //   k_pos: [n_kv,    n_rows] I32
+    //   q_pos: [n_batch, 1     ] I32, position of each query
+    //   q_seq: [n_batch, 1     ] I32, row of k_pos of each query, in [0, n_rows); q has ne3 == 1
+    GGML_API void ggml_flash_attn_ext_banded_set_pos_seq(
+            struct ggml_tensor * a,
+            struct ggml_tensor * k_pos,
+            struct ggml_tensor * q_pos,
+            struct ggml_tensor * q_seq);
+
     // same as ggml_flash_attn_ext, but each q slice attends to its own list of K/V rows
     // q:       [n_embd_k, n_batch, n_head,    ne3]
     // k:       [n_embd_k, n_rows,  n_head_kv, 1  ] shared by all q slices
@@ -2502,16 +2572,16 @@ extern "C" {
     // TODO: add ggml_gated_delta_net_set_bcast() to be able to configure Q, K broadcast type: tiled vs interleaved [TAG_GGML_GDN_BCAST]
     // ref: https://github.com/ggml-org/llama.cpp/pull/19468#discussion_r2786394306
     //
-    // tensor shapes (H_v % H_k == 0):
+    // tensor shapes (S_k == S_v, H_v % H_k == 0):
     //   q, k  : [S_k, H_k, n_tokens, n_seqs]
     //   v     : [S_v, H_v, n_tokens, n_seqs]
-    //   g     : [1, H_v, n_tokens, n_seqs] (scalar gate) or [S_k, H_v, n_tokens, n_seqs] (KDA)
+    //   g     : [1, H_v, n_tokens, n_seqs] (scalar gate) or [S_v, H_v, n_tokens, n_seqs] (KDA)
     //   beta  : [1, H_v, n_tokens, n_seqs]
-    //   state : [S_k, S_v, H_v, n_seqs] -- initial recurrent state s0
+    //   state : [S_v, S_v, H_v, n_seqs] -- initial recurrent state s0
     //
     // q, k and v are F32 or BF16 (one type for the three), the other inputs and the output are F32
     //
-    // the output packs the attention scores [S_v, H_v, n_tokens, n_seqs] followed by the final state [S_k, S_v, H_v, n_seqs]
+    // the output packs the attention scores [S_v, H_v, n_tokens, n_seqs] followed by the final state [S_v, S_v, H_v, n_seqs]
     //
     // replay (optional, set all of pend_k, pend_v, pend_gb and n_rep, or none): first runs the pending tokens of the
     // previous ubatch, so that a rollback only drops pending tokens instead of restoring a snapshot
@@ -2549,22 +2619,13 @@ extern "C" {
             int64_t               K),
         "use ggml_gated_delta_net_ext instead");
 
-    // TurboQuant Walsh-Hadamard Transform (O(d log d) rotation for KV cache compression)
-    // Applies WHT rotation to 128-element groups along ne[0]: sign1 -> butterfly -> sign2 -> normalize
-    // direction: 0 = forward (signs1 -> WHT -> signs2), 1 = inverse (signs2 -> WHT -> signs1)
-    GGML_API struct ggml_tensor * ggml_turbo_wht(
-            struct ggml_context * ctx,
-            struct ggml_tensor  * a,
-            int                   direction,
-            int                   group_size,    // 0 = auto (64 or 128 from ne[0])
-            struct ggml_tensor  * scale);        // NULL = no InnerQ scaling
-
     // DSA lightning indexer
     //
     // q:       [n_embd_idx, n_head_idx, n_batch, ne3 ]
     // k:       [n_embd_idx, 1,          n_kv,    ne3 ]
     // weights: [n_head_idx, n_batch,    1,       ne3 ] !! prescaled !!
     // mask:    [n_kv,       n_batch,    1,       ne33] !! f16 !!
+    //      or: [2,          n_batch,    1,       ne33] !! i32 !! keys in [mask[0], mask[1]) are visible, others -inf
     // res:     [n_kv,       n_batch,    1,       ne3 ]
     //
     // broadcast:
@@ -2645,6 +2706,19 @@ extern "C" {
             struct ggml_tensor  * score,
             struct ggml_tensor  * blocks,
             struct ggml_tensor  * extra);
+
+    // the same selection over an all-zero mask, one bit per cell: I32 [n_kv/32, top_k->ne[1..3]], bit c%32 of word c/32 is set when
+    // cell c is kept. Only for the mask argument of ggml_flash_attn_ext (see there), ROCm backend only
+    GGML_API struct ggml_tensor * ggml_top_k_mask_bits(
+            struct ggml_context * ctx,
+            int64_t               n_kv,
+            struct ggml_tensor  * top_k,
+            struct ggml_tensor  * score,
+            struct ggml_tensor  * blocks,
+            struct ggml_tensor  * extra);
+
+    // true if mask is a bit mask over the cells of k (as opposed to the I32 position mask)
+    GGML_API bool ggml_flash_attn_ext_mask_is_bits(const struct ggml_tensor * mask, const struct ggml_tensor * k);
 
     // custom operators
 

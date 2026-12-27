@@ -5,28 +5,9 @@
 #include "llama-model.h"
 
 #include <algorithm>
-#include <cassert>
 #include <cstdlib>
 #include <cstring>
-
-static ggml_type parse_kv_type_env(const char * env_name, ggml_type fallback) {
-    const char * val = std::getenv(env_name);
-    if (!val || !val[0]) {
-        return fallback;
-    }
-    if (std::strcmp(val, "f32") == 0)     return GGML_TYPE_F32;
-    if (std::strcmp(val, "f16") == 0)     return GGML_TYPE_F16;
-    if (std::strcmp(val, "bf16") == 0)    return GGML_TYPE_BF16;
-    if (std::strcmp(val, "f8_e4m3") == 0) return GGML_TYPE_F8_E4M3;
-    if (std::strcmp(val, "q8_0") == 0)    return GGML_TYPE_Q8_0;
-    if (std::strcmp(val, "q4_0") == 0)    return GGML_TYPE_Q4_0;
-    if (std::strcmp(val, "q4_1") == 0)    return GGML_TYPE_Q4_1;
-    if (std::strcmp(val, "iq4_nl") == 0)  return GGML_TYPE_IQ4_NL;
-    if (std::strcmp(val, "q5_0") == 0)    return GGML_TYPE_Q5_0;
-    if (std::strcmp(val, "q5_1") == 0)    return GGML_TYPE_Q5_1;
-    LLAMA_LOG_WARN("%s: unknown KV type %s=%s, falling back to %s\n", __func__, env_name, val, ggml_type_name(fallback));
-    return fallback;
-}
+#include <cassert>
 
 //
 // llama_kv_cache_iswa
@@ -47,9 +28,10 @@ llama_kv_cache_iswa::llama_kv_cache_iswa(
            llama_memory_t   mem_other,
     const layer_filter_cb & filter,
     const  layer_reuse_cb & reuse,
-    const  layer_share_cb & share) :
+    const  layer_share_cb & share,
+                     bool   swa_moves) :
     llama_kv_cache_iswa(model, no_alloc, model.hparams, type_k, type_v, v_trans, offload, swa_full, unified,
-            kv_size, n_seq_max, n_ubatch, mem_other, filter, reuse, share) {
+            kv_size, n_seq_max, n_ubatch, mem_other, filter, reuse, share, swa_moves) {
 }
 
 llama_kv_cache_iswa::llama_kv_cache_iswa(
@@ -68,7 +50,8 @@ llama_kv_cache_iswa::llama_kv_cache_iswa(
            llama_memory_t   mem_other,
     const layer_filter_cb & filter,
     const  layer_reuse_cb & reuse,
-    const  layer_share_cb & share) : unified(unified) {
+    const  layer_share_cb & share,
+                     bool   swa_moves) : unified(unified) {
 
     // chain filters
     const layer_filter_cb filter_base = [&](int32_t il) {
@@ -92,6 +75,12 @@ llama_kv_cache_iswa::llama_kv_cache_iswa(
     // note: the SWA cache is always padded to 256 for performance
     //       https://github.com/ggml-org/llama.cpp/issues/17037
     uint32_t size_swa = GGML_PAD(std::min(size_base, hparams.n_swa*(unified ? n_seq_max : 1) + n_ubatch), 256);
+
+    // [TAG_KVU_RESIDENT] a unified SWA cache holds the windows of the resident sequences only
+    if (unified && llama_kv_seq_resident_cap() > 0 && llama_kv_seq_resident_cap() < n_seq_max) {
+        size_swa = GGML_PAD(std::min(size_base, hparams.n_swa*llama_kv_seq_resident_cap() + n_ubatch), 256);
+        LLAMA_LOG_INFO("%s: SWA KV cache sized for %u resident sequences of %u\n", __func__, llama_kv_seq_resident_cap(), n_seq_max);
+    }
 
     // when using full-size SWA cache, we set the SWA cache size to be equal to the base cache size
     if (swa_full) {
@@ -118,18 +107,13 @@ llama_kv_cache_iswa::llama_kv_cache_iswa(
             v_trans, offload, unified, size_base, n_seq_max,
             0, LLAMA_SWA_TYPE_NONE, mem_other_base, filter_base, reuse, share);
 
-    const ggml_type type_k_swa = parse_kv_type_env("LLAMA_KV_SWA_TYPE_K", type_k);
-    const ggml_type type_v_swa = parse_kv_type_env("LLAMA_KV_SWA_TYPE_V", type_v);
-
-    LLAMA_LOG_INFO("%s: creating     SWA KV cache, size = %u cells (K=%s, V=%s; global K=%s, V=%s)\n",
-            __func__, size_swa,
-            ggml_type_name(type_k_swa), ggml_type_name(type_v_swa),
-            ggml_type_name(type_k),     ggml_type_name(type_v));
+    LLAMA_LOG_INFO("%s: creating     SWA KV cache, size = %u cells\n", __func__, size_swa);
 
     kv_swa = std::make_unique<llama_kv_cache>(
-            model, no_alloc, hparams, type_k_swa, type_v_swa,
+            model, no_alloc || swa_moves, hparams, type_k, type_v,
             v_trans, offload, unified, size_swa, n_seq_max,
             hparams.n_swa, hparams.swa_type, mem_other_swa, filter_swa, reuse, share);
+    kv_swa->set_swa_full(swa_full);
 }
 
 void llama_kv_cache_iswa::clear(bool data) {
@@ -154,6 +138,17 @@ void llama_kv_cache_iswa::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_ds
 void llama_kv_cache_iswa::seq_keep(llama_seq_id seq_id) {
     kv_base->seq_keep(seq_id);
     kv_swa ->seq_keep(seq_id);
+}
+
+bool llama_kv_cache_iswa::can_keep_batch() const {
+    return kv_base->can_keep_batch() && kv_swa->can_keep_batch();
+}
+
+bool llama_kv_cache_iswa::seq_keep_batch(llama_seq_id seq_id, const int32_t * idxs, int32_t n_idxs) {
+    const bool res_base = kv_base->seq_keep_batch(seq_id, idxs, n_idxs);
+    const bool res_swa  = kv_swa ->seq_keep_batch(seq_id, idxs, n_idxs);
+
+    return res_base && res_swa;
 }
 
 void llama_kv_cache_iswa::seq_add(llama_seq_id seq_id, llama_pos p0, llama_pos p1, llama_pos shift) {
@@ -184,6 +179,8 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_kv_cache_iswa::memory_breakdo
 }
 
 llama_memory_context_ptr llama_kv_cache_iswa::init_batch(llama_batch_allocr & balloc, uint32_t n_ubatch, bool embd_all) {
+    uint32_t n_rows_last = 0; // see llama_kv_cache::split_again
+
     // first try simple split
     do {
         if (!unified) {
@@ -209,6 +206,10 @@ llama_memory_context_ptr llama_kv_cache_iswa::init_batch(llama_batch_allocr & ba
             break;
         }
 
+        if (llama_kv_cache::fa_unified_mask_resplit(ubatches, kv_base->get_n_seq_max())) {
+            break;
+        }
+
         auto sinfos_base = kv_base->prepare(ubatches);
         if (sinfos_base.empty()) {
             break;
@@ -221,13 +222,20 @@ llama_memory_context_ptr llama_kv_cache_iswa::init_batch(llama_batch_allocr & ba
 
         assert(sinfos_base.size() == sinfos_swa.size());
 
+        if (!embd_all) {
+            n_rows_last = kv_swa->split_again();
+            if (n_rows_last > 0) {
+                break;
+            }
+        }
+
         return std::make_unique<llama_kv_cache_iswa_context>(
                 this, std::move(sinfos_base), std::move(sinfos_swa), std::move(ubatches));
     } while (false);
 
     // if it fails, try equal split
-    do {
-        balloc.split_reset();
+    while (true) {
+        balloc.split_reset(0, n_rows_last);
 
         std::vector<llama_ubatch> ubatches;
         while (true) {
@@ -257,9 +265,16 @@ llama_memory_context_ptr llama_kv_cache_iswa::init_batch(llama_batch_allocr & ba
 
         assert(sinfos_base.size() == sinfos_swa.size());
 
+        if (!embd_all && n_rows_last == 0) {
+            n_rows_last = kv_swa->split_again();
+            if (n_rows_last > 0) {
+                continue;
+            }
+        }
+
         return std::make_unique<llama_kv_cache_iswa_context>(
                 this, std::move(sinfos_base), std::move(sinfos_swa), std::move(ubatches));
-    } while (false);
+    }
 
     // TODO: if we fail again, we should attempt different splitting strategies
     //       but to do that properly, we first have to refactor the batches to be more flexible
@@ -379,4 +394,30 @@ const llama_kv_cache_context * llama_kv_cache_iswa_context::get_swa()  const {
     assert(status == LLAMA_MEMORY_STATUS_SUCCESS);
 
     return static_cast<const llama_kv_cache_context *>(ctx_swa.get());
+}
+
+//
+// [TAG_KVU_RESIDENT] resident sequence cap
+//
+
+static thread_local uint32_t g_kv_seq_resident = 0;
+
+llama_kv_seq_resident_scope::llama_kv_seq_resident_scope(uint32_t n) {
+    g_kv_seq_resident = n;
+}
+
+llama_kv_seq_resident_scope::~llama_kv_seq_resident_scope() {
+    g_kv_seq_resident = 0;
+}
+
+uint32_t llama_kv_seq_resident_cap() {
+    return g_kv_seq_resident;
+}
+
+bool llama_kvu_resident_enabled() {
+    static const bool enabled = [] {
+        const char * s = getenv("LLAMA_KVU_RESIDENT");
+        return !(s && strcmp(s, "0") == 0);
+    }();
+    return enabled;
 }

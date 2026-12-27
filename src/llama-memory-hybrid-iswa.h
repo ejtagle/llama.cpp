@@ -39,7 +39,8 @@ public:
                      bool   unified,
                             /* layer filters */
     const layer_filter_cb & filter_attn = nullptr,
-    const layer_filter_cb & filter_recr = nullptr);
+    const layer_filter_cb & filter_recr = nullptr,
+                     bool   swa_moves = false);
 
     ~llama_memory_hybrid_iswa() = default;
 
@@ -58,6 +59,11 @@ public:
 
     bool get_can_shift() const override;
 
+    // [TAG_PREEMPT] the recurrent half holds one state per sequence, so the attention half is the pool's
+    bool shares_cells() const override { return mem_attn->shares_cells(); }
+
+    int32_t n_cells_used(const llama_seq_id * seq_free, size_t n_seq_free, int32_t * n_reclaimable) const override { return mem_attn->n_cells_used(seq_free, n_seq_free, n_reclaimable); }
+
     void clear(bool data) override;
 
     bool seq_rm  (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1) override;
@@ -68,6 +74,9 @@ public:
 
     llama_pos seq_pos_min(llama_seq_id seq_id) const override;
     llama_pos seq_pos_max(llama_seq_id seq_id) const override;
+    llama_pos seq_window_start(llama_seq_id seq_id, llama_pos p_end) const override { return mem_attn->seq_window_start(seq_id, p_end); }
+    uint32_t window_seqs(uint32_t n_want) override { return mem_attn->window_seqs(n_want); }
+    bool window_stats(llama_memory_window_info & info) const override { return mem_attn->window_stats(info); }
 
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const override;
 
@@ -83,11 +92,14 @@ public:
     llama_kv_cache_iswa * get_mem_attn() const;
     llama_memory_recurrent * get_mem_recr() const;
 
+    // KV lend (LLAMA_KV_LEND): a larger copy of this memory takes over the recurrent states, whose size does not change
+    void lend_swap_recr(llama_memory_hybrid_iswa & other) { std::swap(mem_recr, other.mem_recr); }
+
 private:
     const llama_hparams & hparams;
 
     const std::unique_ptr<llama_kv_cache_iswa> mem_attn;
-    const std::unique_ptr<llama_memory_recurrent> mem_recr;
+    std::unique_ptr<llama_memory_recurrent> mem_recr;
 };
 
 class llama_memory_hybrid_iswa_context : public llama_memory_context_i {

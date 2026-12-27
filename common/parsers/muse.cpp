@@ -1,6 +1,45 @@
 #include "parsers.h"
 
+#include <cstdlib>
+#include <cstring>
+
 namespace {
+
+// A raw value can be the string or JSON. The type alone decides that only when the union has no other limits:
+// a value excluded by an enum, a pattern or a bound has to stay the string.
+static bool muse_plain_union(const json & params, const std::string & name) {
+    if (!params.is_object() || !params.contains("properties") || !params.at("properties").contains(name)) {
+        return false;
+    }
+    const auto & schema = params.at("properties").at(name);
+    auto plain = [](const json & node, const char * field) {
+        if (!node.is_object() || !node.contains(field)) {
+            return false;
+        }
+        for (auto it = node.begin(); it != node.end(); ++it) {
+            const std::string key = it.key();
+            if (key != field && key != "description" && key != "title" && key != "default" && key != "examples" &&
+                key != "items" && key != "properties" && key != "required" && key != "additionalProperties") {
+                return false;
+            }
+        }
+        return true;
+    };
+    if (plain(schema, "type")) {
+        return schema.at("type").is_array();
+    }
+    for (const char * field : { "anyOf", "oneOf" }) {
+        if (plain(schema, field) && schema.at(field).is_array()) {
+            for (const auto & alt : schema.at(field)) {
+                if (!plain(alt, "type") || !alt.at("type").is_string()) {
+                    return false;
+                }
+            }
+            return true;
+        }
+    }
+    return false;
+}
 
 struct muse_dialect final : common_chat_dialect {
     bool is_freeform_reasoning;
@@ -108,8 +147,8 @@ common_chat_params muse_dialect::init(
         }
 
         if (has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE) {
-            auto arg_close    = p.tool_arg_close(p.literal("</atem:parameter>"));
-            auto string_value = p.rule("xml-arg-string", p.through(p.tool_arg_string_value(p.until("</atem:parameter>")), arg_close));
+            auto string_value = p.through(p.tool_arg_string_value(p.until("</atem:parameter>")),
+                                        p.tool_arg_close(p.literal("</atem:parameter>")));
 
             auto tool_choice = p.choice();
             foreach_function(inputs.tools, [&](size_t tool_index, const json & tool) {
@@ -118,34 +157,26 @@ common_chat_params muse_dialect::init(
 
                 std::vector<common_peg_parser> arg_rules;
                 foreach_parameter(function, [&](size_t param_index, const common_chat_schema_property & prop, const common_chat_schema_document_ptr & doc) {
-                    auto types = prop.schema->value_types();
-
                     auto value_parser = p.eps();
-                    if (types.is_only(common_chat_schema::TYPE_STRING)) {
+                    // LLAMA_MUSE_XML_UNION=0 returns every value of a union with string as the string
+                    static const bool typed = [] {
+                        const char * env = std::getenv("LLAMA_MUSE_XML_UNION");
+                        return env == nullptr || std::strcmp(env, "0") != 0;
+                    }();
+                    const auto types = prop.schema->value_types();
+                    if (typed && types.has(common_chat_schema::TYPE_STRING) && !types.is_only(common_chat_schema::TYPE_STRING) &&
+                        muse_plain_union(common_chat_tool_parameters(function), prop.name)) {
+                        // Both the value and its closing tag have to match, "2 dollars" is a string. The grammar allows any text
+                        auto raw = p.rule("xml-arg-string", string_value);
+                        value_parser = p.gbnf(
+                            p.atomic(p.tool_arg_json_value(p.json_value_of(types)) + p.tool_arg_close(p.literal("</atem:parameter>"))) | raw,
+                            "xml-arg-string");
+                    } else if (prop.schema->may_be_string()) {
                         value_parser = string_value;
-                    } else if (types.has(common_chat_schema::TYPE_STRING)) {
-                        // The string alternative accepts any text, so only the parser needs the JSON alternatives.
-                        auto json_value = p.choice();
-                        if (types.has(common_chat_schema::TYPE_OBJECT)) {
-                            json_value |= p.json_object();
-                        }
-                        if (types.has(common_chat_schema::TYPE_ARRAY)) {
-                            json_value |= p.json_array();
-                        }
-                        if (types.has(common_chat_schema::TYPE_NUMBER) || types.has(common_chat_schema::TYPE_INTEGER)) {
-                            json_value |= p.json_number();
-                        }
-                        if (types.has(common_chat_schema::TYPE_BOOLEAN)) {
-                            json_value |= p.json_bool();
-                        }
-                        if (types.has(common_chat_schema::TYPE_NULL)) {
-                            json_value |= p.json_null();
-                        }
-                        value_parser = p.gbnf(p.atomic(p.tool_arg_json_value(json_value) + arg_close) | string_value, "xml-arg-string");
                     } else {
                         value_parser = p.tool_arg_json_value(
                                 p.schema(p.json(), "tool-" + std::to_string(tool_index) + "-arg-" + std::to_string(param_index) + "-schema", doc, *prop.schema))
-                            + arg_close;
+                            + p.tool_arg_close(p.literal("</atem:parameter>"));
                     }
 
                     arg_rules.push_back(p.tool_arg(

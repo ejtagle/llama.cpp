@@ -1,19 +1,10 @@
-#pragma once
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
 
-// MoE expert cache registration entry point, called from ggml_backend_cuda_reg().
-// Registers the provider API with the backend registry (see ggml-backend-moe-cache.h).
+#include "common-context.cuh"
+#include "common-reduce.cuh"
+#include "ggml.h"
 
-#include <stddef.h>
+void ggml_cuda_op_moe_cache_lookup(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 
-#ifdef __cplusplus
-extern "C" {
-#endif
-
-void ggml_cuda_moe_cache_register(void * reg);
-
-// Surrender the device's cache VRAM under allocator pressure; returns bytes freed.
-size_t ggml_moe_cache_trim(int device);
-
-#ifdef __cplusplus
-}
-#endif
+bool ggml_cuda_moe_cache_lookup_supported(const ggml_tensor * op);

@@ -24,7 +24,7 @@
 #include <unordered_map>
 #include <vector>
 
-const std::array<ggml_type, 30> all_types = {
+const std::array<ggml_type, 33> all_types = {
     GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16,
     GGML_TYPE_Q4_0, GGML_TYPE_Q4_1,
     GGML_TYPE_Q5_0, GGML_TYPE_Q5_1,
@@ -41,6 +41,7 @@ const std::array<ggml_type, 30> all_types = {
     GGML_TYPE_PTQ1_0,
     GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_S,
     GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ1_S, GGML_TYPE_IQ1_M,
+    GGML_TYPE_IQ1_XS, GGML_TYPE_IQ1_XXS, GGML_TYPE_IQ1_XXXS,
     GGML_TYPE_IQ4_NL, GGML_TYPE_IQ3_S, GGML_TYPE_IQ4_XS,
 };
 
@@ -1053,6 +1054,7 @@ test_group test_op_group(ggml_op op) {
         case GGML_OP_POOL_2D_BACK:
             return TEST_GROUP_CONV;
         case GGML_OP_FLASH_ATTN_EXT:
+        case GGML_OP_FLASH_ATTN_EXT_BANDED:
         case GGML_OP_FLASH_ATTN_BACK:
         case GGML_OP_SOFT_MAX:
         case GGML_OP_SOFT_MAX_BACK:
@@ -1187,7 +1189,7 @@ test_status_t test_case::eval(ggml_backend_t backend1,
     mode = MODE_TEST;
 
     ggml_init_params params = {
-        /* .mem_size = */ ggml_tensor_overhead()*128 + ggml_graph_overhead(),
+        /* .mem_size = */ ggml_tensor_overhead()*max_tensors() + ggml_graph_overhead(),
         /* .mem_base = */ NULL,
         /* .no_alloc = */ true,
     };
@@ -1276,6 +1278,15 @@ test_status_t test_case::eval(ggml_backend_t backend1,
     initialize_tensors(ctx.get());
     if (ctx_weights) {
         initialize_tensors(ctx_weights.get());
+    }
+
+    // some tests set only their own inputs. A sentinel would then keep what was in the memory before, and a NaN there fails the test
+    std::vector<float> sentinel_data(sentinel_size);
+    for (int i = 0; i < sentinel_size; i++) {
+        sentinel_data[i] = (float) (i + 1);
+    }
+    for (ggml_tensor * sentinel : sentinels) {
+        ggml_backend_tensor_set(sentinel, sentinel_data.data(), 0, ggml_nbytes(sentinel));
     }
 
     // compare
@@ -1407,6 +1418,9 @@ bool test_case::eval_perf(ggml_backend_t backend, const char * op_names_filter, 
     ggml_context_ptr ctx_weights(use_weights ? ggml_init(params) : nullptr);
     GGML_ASSERT(!use_weights || ctx_weights);
 
+    // as in eval: build_graph may expand nodes into gf
+    gf = ggml_new_graph_custom(ctx.get(), graph_nodes, false);
+
     ggml_tensor * out             = build_graph(ctx.get(), ctx_weights.get());
     current_op_name               = op_desc(out);
     if (!matches_filter(out, op_names_filter)) {
@@ -1449,7 +1463,6 @@ bool test_case::eval_perf(ggml_backend_t backend, const char * op_names_filter, 
     }
 
     // build graph
-    ggml_cgraph * gf = ggml_new_graph_custom(ctx.get(), graph_nodes, false);
     ggml_build_forward_expand(gf, out);
 
     // warmup run

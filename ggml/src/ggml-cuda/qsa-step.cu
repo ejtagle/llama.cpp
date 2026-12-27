@@ -22,9 +22,7 @@
 
 static int qsa_env(const char * name) {
     const char * e = getenv(name);
-    // P40 measurement: both step fusions gave +2.8% decode after a 2,828-token
-    // prompt. Default them on; set the env var to 0 to opt out.
-    return e != nullptr ? atoi(e) : 1;
+    return e != nullptr ? atoi(e) : 0;
 }
 
 // what every fusion here needs: the nodes i .. last run on the main stream, nothing forks or joins between them

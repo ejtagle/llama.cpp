@@ -333,7 +333,28 @@ struct mtmd_image_tokens {
 
     bool can_batch_with(const mtmd_image_tokens & other) {
         // a canvas chunk holds a whole image group, its layout is not given by nx/ny alone
-        return nx == other.nx && ny == other.ny && pos == other.pos && pos != MTMD_POS_TYPE_CANVAS;
+        if (nx != other.nx || ny != other.ny || pos != other.pos || pos == MTMD_POS_TYPE_CANVAS) {
+            return false;
+        }
+
+        // A flat token count (e.g. Gemma 4) loses the aspect ratio. The vision
+        // graph and its position inputs use the first preprocessed grid throughout.
+        static const bool check_shape = [] {
+            const char * env = std::getenv("MTMD_BATCH_CHECK_SHAPE");
+            return !env || std::strcmp(env, "0") != 0;
+        }();
+        if (!check_shape) {
+            return true;
+        }
+        const auto & a = batch_f32.entries;
+        const auto & b = other.batch_f32.entries;
+        if (a.empty() || b.empty()) {
+            return false;
+        }
+        const auto same_grid = [&](const auto & img) {
+            return img.nx() == a.front().nx() && img.ny() == a.front().ny();
+        };
+        return std::all_of(a.begin(), a.end(), same_grid) && std::all_of(b.begin(), b.end(), same_grid);
     }
 
     mtmd_image_tokens clone() {
@@ -620,6 +641,7 @@ mtmd_context_params mtmd_context_params_default() {
         /* batch_max_tokens  */ 1024,
         /* progress_callback */ nullptr,
         /* progress_callback_user_data */ nullptr,
+        /* text_ctx          */ nullptr,
     };
     return params;
 }
@@ -975,7 +997,8 @@ struct mtmd_context {
 
         // no_alloc only measures memory, nothing is computed
         backends = std::make_unique<mtmd_backends>(device, no_alloc ? 1 : ctx_params.n_threads, max_nodes,
-                                                   ctx_params.cb_eval, ctx_params.cb_eval_user_data);
+                                                   ctx_params.cb_eval, ctx_params.cb_eval_user_data,
+                                                   no_alloc || !can_share_compute() ? nullptr : ctx_params.text_ctx);
 
         // like llama_context::sched_reserve(), each warmup reserves its graph on the shared scheduler
         mtmd_subctx_params sctx_params {
@@ -1009,8 +1032,9 @@ struct mtmd_context {
         for (size_t i = 0; i < backends->ptrs.size(); ++i) {
             const size_t size = ggml_backend_sched_get_buffer_size(backends->sched.get(), backends->ptrs[i]);
             if (size > 1) {
-                LOG_INF("%s: %10s compute buffer size = %8.2f MiB\n", __func__,
-                        ggml_backend_buft_name(backends->bufts[i]), size / 1024.0 / 1024.0);
+                LOG_INF("%s: %10s compute buffer size = %8.2f MiB%s\n", __func__,
+                        ggml_backend_buft_name(backends->bufts[i]), size / 1024.0 / 1024.0,
+                        backends->text_ctx ? " (the one of the text model, LLAMA_SHARE_ENCODER_BUFFERS=1)" : "");
             }
         }
 
@@ -1076,6 +1100,12 @@ struct mtmd_context {
         projector_type proj = ctx_v->model.proj_type;
 
         switch (proj) {
+            case PROJECTOR_TYPE_INKLING:
+                {
+                    // renderer opens each image part with <|content_image|>; block framing comes from the template
+                    img_beg = "<|content_image|>";
+                    image_preproc = std::make_unique<mtmd_image_preprocessor_inkling>(models.v.get());
+                } break;
             case PROJECTOR_TYPE_MLP:
             case PROJECTOR_TYPE_MLP_NORM:
             case PROJECTOR_TYPE_LDP:
@@ -1310,6 +1340,7 @@ struct mtmd_context {
                     image_preproc = std::make_unique<mtmd_image_preprocessor_dyn_size>(models.v.get());
                 } break;
             case PROJECTOR_TYPE_KIMIK25:
+            case PROJECTOR_TYPE_KIMIK3:
                 {
                     // GLM-5.2-V reuses the Kimi-K2.5 vision encoder and projector, but marks
                     // images with its own tokens, so decide based on the text model vocab
@@ -1463,6 +1494,11 @@ struct mtmd_context {
         GGML_ASSERT(image_preproc != nullptr);
     }
 
+    // the audio generation steps run between the decodes of a reply and keep contexts of their own
+    bool can_share_compute() const {
+        return !models.gen_a;
+    }
+
     void init_audio(bool warmup) {
         GGML_ASSERT(ctx_a != nullptr);
         audio_preproc.reset();
@@ -1474,6 +1510,13 @@ struct mtmd_context {
 
         // set preprocessor
         switch (proj) {
+            case PROJECTOR_TYPE_INKLING:
+                {
+                    // <|content_audio_input|> ... <|audio_end|>, matching the renderer's audio framing
+                    aud_beg = "<|content_audio_input|>";
+                    aud_end = "<|audio_end|>";
+                    audio_preproc = std::make_unique<mtmd_audio_preprocessor_inkling>(models.a.get());
+                } break;
             case PROJECTOR_TYPE_QWEN2A:
             case PROJECTOR_TYPE_QWEN25O:
                 {
@@ -1630,7 +1673,7 @@ struct mtmd_context {
         // initialize audio preprocessor
         if (audio_preproc) {
             audio_preproc->mel_config.n_threads = n_threads;
-            audio_preproc->mel_config.sched     = backends->sched.get();
+            audio_preproc->mel_config.sched     = backends->log_mel_sched();
             audio_preproc->initialize();
             // only the preprocessors that use the log-mel graph fill n_fft_bins
             if (audio_preproc->mel_config.n_fft_bins > 0 && warmup) {
@@ -1706,11 +1749,32 @@ private:
     }
 };
 
+// MTMD_GPU_OOM_CPU_FALLBACK=0: a projector whose weights do not fit on the GPU fails to load, as before
+static bool mtmd_gpu_oom_cpu_fallback_enabled() {
+    const char * env = getenv("MTMD_GPU_OOM_CPU_FALLBACK");
+    return env == nullptr || atoi(env) != 0;
+}
+
 mtmd_context * mtmd_init_from_file(const char * mmproj_fname,
         const struct llama_model * text_model,
         const struct mtmd_context_params ctx_params) {
     try {
         return new mtmd_context(mmproj_fname, text_model, ctx_params);
+    } catch (const mtmd_buffer_alloc_error & e) {
+        if (!ctx_params.use_gpu || !mtmd_gpu_oom_cpu_fallback_enabled()) {
+            LOG_ERR("%s: error: %s\n", __func__, e.what());
+            return nullptr;
+        }
+        // the GPU context was destroyed with the exception, so its buffers are free again
+        LOG_WRN("%s: %s; loading the projector on the CPU instead (MTMD_GPU_OOM_CPU_FALLBACK=0 to fail)\n", __func__, e.what());
+    } catch (const std::exception & e) {
+        LOG_ERR("%s: error: %s\n", __func__, e.what());
+        return nullptr;
+    }
+    try {
+        mtmd_context_params cpu_params = ctx_params;
+        cpu_params.use_gpu = false;
+        return new mtmd_context(mmproj_fname, text_model, cpu_params);
     } catch (const std::exception & e) {
         LOG_ERR("%s: error: %s\n", __func__, e.what());
         return nullptr;
@@ -2223,23 +2287,35 @@ struct mtmd_tokenizer {
                 }
 
                 size_t n_tokens = 0;
-                for (auto & e : preproc_out.entries) {
-                    n_tokens += ctx->ctx_v->model.n_output_tokens(&e, is_video);
-                    if (ctx->ctx_v->model.n_temporal_merge() == 2) {
-                        // [QWEN_VIDEO] pair input is merged to the same embd, so only count as one image
-                        break;
+                if (ctx->proj_type_v() == PROJECTOR_TYPE_INKLING) {
+                    GGML_ASSERT(preproc_out.entries.size() % 2 == 0);
+                    n_tokens = preproc_out.entries.size() / 2;
+                } else {
+                    for (auto & e : preproc_out.entries) {
+                        n_tokens += ctx->ctx_v->model.n_output_tokens(&e, is_video);
+                        if (ctx->ctx_v->model.n_temporal_merge() == 2) {
+                            // [QWEN_VIDEO] pair input is merged to the same embd, so only count as one image
+                            break;
+                        }
                     }
                 }
 
                 mtmd_image_tokens_ptr image_tokens(new mtmd_image_tokens);
 
                 // [QWEN_VIDEO] improve this in the future
-                image_tokens->n_temporal_merge = ctx->ctx_v->model.n_temporal_merge();
+                // Inkling's pair is internal to each patch; it must not merge consecutive user bitmaps as video frames.
+                image_tokens->n_temporal_merge = ctx->proj_type_v() == PROJECTOR_TYPE_INKLING
+                    ? 2
+                    : ctx->ctx_v->model.n_temporal_merge();
 
                 if (mtmd_decode_use_mrope(ctx)) {
                     // for Qwen2VL, we need this information for M-RoPE decoding positions
                     image_tokens->nx = ctx->ctx_v->model.n_output_tokens_x(&preproc_out.entries[0], is_video);
                     image_tokens->ny = ctx->ctx_v->model.n_output_tokens_y(&preproc_out.entries[0], is_video);
+                } else if (ctx->proj_type_v() == PROJECTOR_TYPE_INKLING) {
+                    // n_tokens() multiplies 1x1 by the number of temporal groups.
+                    image_tokens->nx = 1;
+                    image_tokens->ny = 1;
                 } else {
                     // other models, we only need the total number of tokens
                     image_tokens->nx = n_tokens;
@@ -5850,6 +5926,10 @@ int32_t mtmd_get_n_reallocs_unexpected(const mtmd_context * ctx) {
     return ctx->backends->n_reallocs_unexpected;
 }
 
+bool mtmd_shares_text_compute(const mtmd_context * ctx) {
+    return ctx->backends->text_ctx != nullptr;
+}
+
 size_t mtmd_get_compute_buffer_size(const mtmd_context * ctx) {
     size_t res = 0;
     for (const auto & [dev, size] : ctx->backends->get_mem_compute()) {
@@ -5884,6 +5964,9 @@ mtmd_memory_usage mtmd_get_memory_usage(const char * mmproj_fname,
         }
         mtmd_memory_usage res;
         res.backend_mem_usage = std::move(total_mem);
+        if (ctx->can_share_compute()) {
+            res.backend_mem_shareable = ctx->backends->get_mem_compute();
+        }
         res.image_max_tokens  = ctx->ctx_v ? ctx->ctx_v->model.image_max_tokens() : -1;
         res.use_non_causal    = ctx->ctx_v ? mtmd_decode_use_non_causal(ctx.get(), nullptr) : false;
         return res;

@@ -3,6 +3,7 @@
 #include "server-common.h"
 #include "server-task.h"
 
+#include <cstdlib>
 #include <filesystem>
 #include <list>
 #include <memory>
@@ -19,6 +20,26 @@ struct server_prompt_reuse {
 
     // restore this checkpoint first, nullptr when the live state is used as it is
     std::shared_ptr<const common_prompt_checkpoint> ckpt;
+};
+
+// which context checkpoints of a prompt are worth a pass of their own over the weights
+// a checkpoint saves a later request the tokens between it and the restart point before it. A few tokens more in a batch that
+// runs anyway cost less than a batch of their own now, plus the copy of the state
+// env: LLAMA_SERVER_CKPT_MIN_SPAN=END[,USER] (default 0 = off: cut at every point)
+struct server_ckpt_span {
+    int32_t n_end  = 0; // near the end of the prompt: only the next turn or a retry can use the checkpoint
+    int32_t n_user = 8; // at a user message: every new chat with the same system prompt uses it
+
+    bool enabled() const {
+        return n_end > 0;
+    }
+
+    static server_ckpt_span parse(const char * value);
+};
+
+struct server_ckpt_restart {
+    int64_t n_tokens; // a later request restarts from here at best if no further checkpoint is created
+    bool    at_start; // that checkpoint does not exist yet: it has to be created at the start of the current batch
 };
 
 struct server_prompt {
@@ -64,6 +85,11 @@ struct server_prompt {
     // n_past == 0 without a checkpoint means that nothing can be reused
     server_prompt_reuse get_reuse(int32_t n_prefix, bool has_new_tokens, int32_t n_swa, llama_pos pos_min) const;
 
+    // n_start: prompt tokens before the current batch
+    // can_start: the memory holds a state that a checkpoint at n_start can save
+    // n_min: a checkpoint at n_start is not worth it this close to the last one
+    server_ckpt_restart ckpt_restart(int64_t n_start, bool can_start, int32_t n_min) const;
+
     int32_t get_shareable_prefix(const server_tokens & input, bool exact) const;
 };
 
@@ -71,8 +97,28 @@ struct server_prompt_data {
     common_state_data main;
     common_state_data drft;
 
+    // Extra per-sequence state for RAM restores, such as the last MTP hidden row.
+    std::vector<uint8_t> spec;
+
+    // of the state, with LLAMA_SERVER_IDLE_SAVE of the buffers that hold it: they count against --cache-ram
+    static size_t size_of(size_t size_main, size_t size_drft, size_t size_spec);
     size_t size() const {
-        return main.size() + drft.size();
+        return size_of(main.size(), drft.size(), spec.size());
+    }
+};
+
+// the state of an idle slot, copied in steps before anything needs it (LLAMA_SERVER_IDLE_SAVE): it becomes a cache entry when it is complete,
+// and a save that comes earlier only copies the rest
+struct server_prompt_staged {
+    int     id_slot     = -1;
+    int64_t t_last_used = -1;
+    size_t  n_tokens    = 0;
+    size_t  n_done      = 0; // bytes of data.main, then of data.drft
+
+    server_prompt_data data;
+
+    bool matches(int id, int64_t t, size_t n, size_t size_main, size_t size_drft) const {
+        return id_slot == id && t_last_used == t && n_tokens == n && data.main.size() == size_main && data.drft.size() == size_drft;
     }
 };
 
@@ -84,12 +130,23 @@ struct server_prompt_cache_state {
         size_t res = data.size();
 
         for (const auto & ckpt : prompt.checkpoints) {
-            res += ckpt->size();
+            res += server_prompt_data::size_of(ckpt->data_tgt.size(), ckpt->data_dft.size(), ckpt->data_spec.size());
         }
 
         return res;
     }
 };
+
+// value of a LLAMA_SERVER_CACHE_* switch: on when `name` or LLAMA_SERVER_CACHE_HYBRID_KEEP is a non-zero integer
+static inline bool server_prompt_cache_env(const char * name) {
+    for (const char * var : { name, "LLAMA_SERVER_CACHE_HYBRID_KEEP" }) {
+        const char * env = getenv(var);
+        if (env != nullptr && atoi(env) != 0) {
+            return true;
+        }
+    }
+    return false;
+}
 
 // prompt cache on disk, one file per prompt in a flat directory: {compat}-{prompt hash}.cache
 // file: header | tokens | state | draft state | checkpoints
@@ -172,7 +229,16 @@ struct server_prompt_cache {
     server_prompt_cache(int32_t limit_size_mib, size_t limit_tokens) {
         this->limit_size   = 1024ull*1024ull*(limit_size_mib < 0 ? 0 : limit_size_mib);
         this->limit_tokens = limit_tokens;
+        if (idle_save && limit_size > 0) {
+            common_state_set_limit(limit_size, /*exact*/ true); // together with the states, see n_free()
+        }
     }
+
+    // LLAMA_SERVER_IDLE_SAVE=1: an idle server copies the chats of its slots here at once, not when another chat starts and waits for it, and keeps
+    // buffers for the next checkpoints ready. All of it counts against limit_size
+    // 2 (test knob): a copy takes three steps and stops after each as if a request had come
+    static int get_idle_save();
+    const int idle_save = get_idle_save();
 
     std::list<server_prompt_cache_state> states;
 
@@ -185,11 +251,50 @@ struct server_prompt_cache {
     // in tokens, 0 = no limit
     size_t limit_tokens = 0;
 
+    // env: LLAMA_SERVER_CACHE_HYBRID_KEEP=1 turns on both switches below; each one also has its own variable.
+    // both are default off, and with both off the cache behaves exactly as before.
+
+    // env: LLAMA_SERVER_CACHE_CKPT_TRIM=1
+    // when a prompt's state plus its context checkpoints exceeds limit_size but the state alone fits, alloc()
+    // drops the oldest checkpoints from the cached copy until it fits, instead of not caching the prompt at all
+    bool ckpt_trim = server_prompt_cache_env("LLAMA_SERVER_CACHE_CKPT_TRIM");
+
+    // env: LLAMA_SERVER_CACHE_KEEP_NEXT=1
+    // update_prompt_cache sets `keep` to the entry the next task on the slot restores, around the slot's save
+    bool keep_next = server_prompt_cache_env("LLAMA_SERVER_CACHE_KEEP_NEXT");
+
+    // an entry alloc() must not evict to make room (nullptr = none). if it is the only entry left to evict,
+    // the one with fewer tokens goes: either the new prompt is not cached, or `keep` is evicted
+    const server_prompt_cache_state * keep = nullptr;
+
     size_t size() const;
 
     size_t n_tokens() const;
 
-    server_prompt_cache_state * alloc(const server_prompt & prompt, size_t state_size_main, size_t state_size_drft);
+    // the task that is about to restore a state after the next alloc(), if any: when RAM is short (server-host-ram.h), that state is not dropped
+    const server_tokens *                          next_tokens = nullptr;
+    const std::vector<common_adapter_lora_info> *  next_lora   = nullptr;
+
+    // gives at least n_bytes of RAM back if it can: unused buffers first, then the oldest states but `stay`. returns what it gave back
+    size_t release_ram(size_t n_bytes, const server_prompt_cache_state * stay = nullptr);
+
+    // ready: take these buffers for the state instead of new ones
+    server_prompt_cache_state * alloc(const server_prompt & prompt, size_t state_size_main, size_t state_size_drft, server_prompt_data * ready = nullptr,
+            std::vector<uint8_t> data_spec = {});
+
+    server_prompt_staged staged;
+
+    // whether a state of this size can be added while no request needs the room: the prompt is not cached yet and no other prompt has to go.
+    // the cached prompts that this one contains are removed then
+    bool make_idle_room(const server_prompt & prompt, size_t state_size);
+
+    // removes the cached states of this chat, also those of its earlier turns
+    void forget(const server_prompt & prompt);
+
+    // what is left of limit_size, for buffers that are kept ready
+    size_t n_free() const {
+        return limit_size > 0 ? limit_size - std::min(limit_size, size() + staged.data.size()) : SIZE_MAX;
+    }
 
     // the cached state that is a better starting point than `prompt` for `tokens_new`, states.end() if none
     // lcp: the common prefix of that state with `tokens_new`
@@ -201,7 +306,8 @@ struct server_prompt_cache {
 
     // restore the result of find_better into the slot `id_slot`
     // n_ctx_slot: longer prompts are not loaded from the disk
-    bool load(server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot, int32_t n_ctx_slot);
+    // data_spec: set if a state was restored, empty if that one has no drafter state (it came from the disk)
+    bool load(server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot, int32_t n_ctx_slot, std::optional<std::vector<uint8_t>> * data_spec = nullptr);
 
     void update();
 
@@ -209,6 +315,9 @@ struct server_prompt_cache {
     void flush_to_disk();
 
 private:
+    // drops the oldest states if the system runs short of RAM with the new state of `need` bytes. false: there is no room for it
+    bool make_ram_room(const server_prompt & prompt, size_t need);
+
     void save_to_disk(const server_prompt_cache_state & state);
 
     void pop_oldest();
