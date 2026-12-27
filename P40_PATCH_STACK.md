@@ -817,9 +817,18 @@ The switch is now on by default; `LLAMA_DFLASH2_CONV_FUSE=0` disables it.
 - The fused path was confirmed active: all three tensors are F32 and the CUDA
   internal op is selected; graph nodes are reduced from nine ops per conv to one.
 
+### DFlash2 probability chain cut (Unsloth PR #988) — opt-in only
+
+Ported `common/draft-chain-cut.h` and the DFlash2 `LLAMA_DFLASH2_P_CUM` rule.
+P40 Glimmer 1.5 ABBA (4,953-token prompt, 128-token reply, n-max 7,
+`LLAMA_DFLASH2_P_CUM=1:1e-6,3:0.4`): baseline mean 28.07 t/s, P_CUM mean
+28.12 t/s (+0.17%, neutral within noise); draft counts 86/120 vs 85/103.
+The PR author measured +5.5% average on RTX 3090 and neutral on RTX 4090.
+Since it is neutral here it stays off by default; the env setting enables it.
+
 The remaining larger Unsloth PRs (#1008/#981/#982/#985/#986/#1040 for Qwen4
-and #683/#988 for DFlash2) are reviewed but not feasible standalone ports yet:
+and #683 for DFlash2) are reviewed but not feasible standalone ports yet:
 their patches do not apply to our upstream base and depend on Unsloth-only
 prerequisite infrastructure (q8_1_once, dsv4_hc_pre_scaled, adapt_last, newer
-DFlash2 layout and internal-op plumbing). The standalone DFlash2 send-cap
-PR (#905) and conv-fusion PR (#682) are included above.
+DFlash2 layout and internal-op plumbing). Standalone DFlash2 send-cap (#905),
+conv-fusion (#682) and the opt-in chain-cut (#988) are included above.

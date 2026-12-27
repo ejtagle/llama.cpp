@@ -1,6 +1,7 @@
 #include "speculative.h"
 
 #include "common.h"
+#include "draft-chain-cut.h"
 #include "ggml.h"
 #include "ggml-cpp.h"
 #include "llama.h"
@@ -1870,6 +1871,9 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
     int32_t selector_top_k = 0;
     // LLAMA_DFLASH2_SEND_MAX=N: draft the whole trained block but send at most N tokens to the target.
     int32_t send_max = 0;
+    common_draft_chain_cut chain_cut;     // LLAMA_DFLASH2_P_CUM: the drafter's own chance ends a draft
+    int32_t                cut_many = 3;  // LLAMA_DFLASH2_P_CUM_MANY
+    std::vector<uint64_t>  n_cut_len;     // drafts by length
 
     // probabilistic drafting: one generator per sequence and the seed it was last seeded with (-1: reseed)
     std::vector<std::mt19937> dflash2_rng;
@@ -1899,9 +1903,32 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
             send_max = 3;
             LOG_WRN("%s: default DFlash2 send cap 3 (use LLAMA_DFLASH2_SEND_MAX=0 to disable)\n", __func__);
         }
+        const char * env_cut = getenv("LLAMA_DFLASH2_P_CUM");
+        chain_cut.parse(env_cut);
+        if (const char * env = getenv("LLAMA_DFLASH2_P_CUM_MANY")) {
+            cut_many = std::max(1, atoi(env));
+        }
+        if (chain_cut.on()) {
+            n_cut_len.assign((size_t) this->params.n_max + 1, 0);
+            LOG_WRN("%s: LLAMA_DFLASH2_P_CUM=%s: the drafter's chance ends a draft of at most %d tokens (%d each while several sequences draft)\n",
+                    __func__, env_cut, this->params.n_max, std::min(cut_many, this->params.n_max));
+        }
         if (use_full_block) {
             LOG_INF("%s: full-block draft geometry: block_size=%d, max returned prefix=%d\n",
                     __func__, block_size, this->params.n_max);
+        }
+    }
+
+    ~common_speculative_impl_draft_dflash2() override {
+        std::string by_len;
+        uint64_t n = 0;
+        for (size_t i = 0; i < n_cut_len.size(); ++i) {
+            by_len += " " + std::to_string(i) + ":" + std::to_string(n_cut_len[i]);
+            n += n_cut_len[i];
+        }
+        if (n > 0) {
+            LOG_WRN("LLAMA_DFLASH2_P_CUM: %llu drafts of one sequence by length:%s\n",
+                    (unsigned long long) n, by_len.c_str());
         }
     }
 
@@ -1959,6 +1986,8 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
             return;
         }
 
+        const bool many = std::count_if(i_block_beg.begin(), i_block_beg.end(), [](int32_t i) { return i >= 0; }) > 1;
+
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
             if (i_block_beg[seq_id] < 0) {
                 continue;
@@ -1988,6 +2017,19 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
             std::vector<float>   probs;
             std::vector<int32_t> sorted_idx;
 
+            common_draft_chain_cut cut;
+            int32_t n_send = send_max;
+            if (chain_cut.on()) {
+                if (many) {
+                    n_send = send_max > 0 ? std::min(send_max, cut_many) : cut_many;
+                } else {
+                    cut = chain_cut;
+                    // Our send cap is on by default (PR #988 assumed it was off). Let P_CUM decide the
+                    // single-sequence length instead of truncating it at three.
+                    n_send = 0;
+                }
+            }
+
             int32_t predecessor = 0;
             for (int32_t i = 1; i <= n_verify_tokens; ++i) {
                 const float * row = lattice + (size_t) (beg + i) * n_embd_dec;
@@ -1996,7 +2038,7 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
 
                 predecessor = (int32_t) std::distance(scores,
                         std::max_element(scores, scores + top_k));
-                if (params.p_min > 0.0f || sample) {
+                if (params.p_min > 0.0f || sample || cut.on()) {
                     // softmax(scores / temp) at the argmax, i.e. 1 / sum(exp((s_k - s_max) / temp))
                     probs.resize(top_k);
                     float sum = 0.0f;
@@ -2004,7 +2046,7 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                         probs[k] = std::exp((scores[k] - scores[predecessor]) / temp);
                         sum += probs[k];
                     }
-                    if (1.0f / sum < params.p_min) {
+                    if (1.0f / sum < params.p_min || !cut.next(i - 1, 1.0f / sum)) {
                         break;
                     }
                     for (int32_t k = 0; k < top_k; ++k) {
@@ -2035,10 +2077,17 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                         q.push_back({ (llama_token) row[k], scores[k], probs[k] });
                     }
                 }
+                if (cut.on()) {
+                    cut.took(probs[predecessor]);
+                }
                 result.push_back((llama_token) row[predecessor]);
-                if (send_max > 0 && (int32_t) result.size() >= send_max) {
+                if (n_send > 0 && (int32_t) result.size() >= n_send) {
                     break;
                 }
+            }
+
+            if (cut.on() && result.size() < n_cut_len.size()) {
+                n_cut_len[result.size()]++;
             }
 
             if (result.size() < (size_t) params.n_min) {
