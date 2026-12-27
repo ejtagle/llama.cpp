@@ -795,8 +795,18 @@ hands the target at most N tokens. The default is now `3` when
 - Capped draft count 87/118 vs uncapped 101/175; the first 80 output characters match.
 - Default verification run logged the cap and measured 28.06 t/s, draft 87/118.
 
-### Dory2.0: redundant CONT removal (shan18 PR #3) — rejected
+### Dory2.0: redundant CONT removal (shan18 PR #3) — enabled
 
-The one-file change applied cleanly but was neutral/slightly slower on the P40:
-old 27.51 / 27.45 t/s, new 27.48 / 27.35 t/s (ABBA, IQ2_S/Q4_K_M path, tg64).
-Reverted, not shipped.
+The one-file change applies cleanly and was kept enabled: old 27.51 / 27.45
+t/s, new 27.48 / 27.35 t/s on the P40 (ABBA, IQ2_S/Q4_K_M path, tg64). The
+difference is inside the +/-0.19 run variance, i.e. neutral on the P40, while
+the PR author measured +3.1% (Q4_K_M) and +4.2% (Q8_0) on Apple M2. It removes
+224 CONT dispatches per token, is output-identical and costs no memory, so it
+is kept enabled by default.
+
+The larger Unsloth PRs (#1008/#981/#982/#985/#986/#1040 for Qwen4 and
+#682/#683/#988 for DFlash2) were reviewed but are not feasible standalone
+ports yet: their patches do not apply to our upstream base and depend on
+Unsloth-only prerequisite infrastructure (q8_1_once, dsv4_hc_pre_scaled,
+adapt_last, newer DFlash2 layout and internal-op plumbing). The small
+standalone DFlash2 send-cap PR (#905) is included above.

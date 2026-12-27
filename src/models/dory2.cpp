@@ -306,8 +306,9 @@ ggml_tensor * llama_model_dory2::graph::build_gdp(llm_graph_input_rs * inp, ggml
     conv = ggml_silu(ctx0, ggml_ssm_conv(ctx0, conv, l.ssm_conv1d));
 
     const auto section = [&](int64_t dim, int64_t count, int64_t offset) {
-        return ggml_cont(ctx0, ggml_view_4d(ctx0, conv, dim, count, nt, ns,
-                dim*ggml_element_size(conv), conv->nb[1], conv->nb[2], offset*ggml_element_size(conv)));
+        auto * view = ggml_view_4d(ctx0, conv, dim, count, nt, ns,
+                dim*ggml_element_size(conv), conv->nb[1], conv->nb[2], offset*ggml_element_size(conv));
+        return (nt == 1 && ns == 1) ? view : ggml_cont(ctx0, view);
     };
     v = ggml_reshape_4d(ctx0, section(vd, m, 0), sv, hv, m*nt, ns);
     k = ggml_reshape_4d(ctx0, section(kd, m, m*vd), sk, hk, m*nt, ns);
@@ -336,7 +337,7 @@ ggml_tensor * llama_model_dory2::graph::build_gdp(llm_graph_input_rs * inp, ggml
     const size_t offset = inp->mctx->get_head()*hparams.n_embd_s()*ggml_element_size(state_all);
     auto * dst = ggml_view_2d(ctx0, state_all, hparams.n_embd_s(), ns, state_all->nb[1], offset);
     ggml_build_forward_expand(gf, ggml_cpy(ctx0, state, dst));
-    out = ggml_cont_2d(ctx0, out, vd, n_tokens);
+    out = (nt == 1 && ns == 1) ? ggml_reshape_2d(ctx0, out, vd, n_tokens) : ggml_cont_2d(ctx0, out, vd, n_tokens);
     out = ggml_mul(ctx0, out, ggml_silu(ctx0, z));
     out = ggml_reshape_3d(ctx0, out, vd/hk, hk, n_tokens);
     out = ggml_rms_norm(ctx0, out, hparams.f_norm_rms_eps);
