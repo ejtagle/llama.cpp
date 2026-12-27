@@ -423,6 +423,73 @@ struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, false, oo
     }
 };
 
+// the output is inverse-rotated in the graph, so TILE only has to dequantize the rotated blocks.
+static __device__ __forceinline__ float fattn_turbo3_centroid(const int idx) {
+    const int m = idx < 4 ? 3 - idx : idx - 4;
+    const float mag = m == 0 ? 0.021663f : m == 1 ? 0.066822f : m == 2 ? 0.118786f : 0.190207f;
+    return idx < 4 ? -mag : mag;
+}
+
+static __device__ __forceinline__ float fattn_turbo4_centroid(const int idx) {
+    const int m = idx < 8 ? 7 - idx : idx - 8;
+    const float mag = m == 0 ? 0.011349f : m == 1 ? 0.034299f : m == 2 ? 0.058050f : m == 3 ? 0.083292f :
+                      m == 4 ? 0.111036f : m == 5 ? 0.143016f : m == 6 ? 0.182877f : 0.241529f;
+    return idx < 8 ? -mag : mag;
+}
+
+template <typename T, int ne>
+static __device__ __forceinline__ void dequantize_V_turbo3(const void * GGML_CUDA_RESTRICT vx, void * GGML_CUDA_RESTRICT dst, const int64_t i0) {
+    const block_turbo3_0 * x = (const block_turbo3_0 *) vx;
+    const int64_t ib  = i0 / QK_TURBO3;
+    const int     off = (int) (i0 % QK_TURBO3);
+    const float norm = __half2float(x[ib].norm);
+    float vals[ne];
+#pragma unroll
+    for (int l = 0; l < ne; ++l) {
+        const int j = off + l;
+        const uint8_t low2 = (x[ib].qs[j/4] >> ((j%4)*2)) & 0x3;
+        const uint8_t hi1  = (x[ib].signs[j/8] >> (j%8)) & 0x1;
+        vals[l] = fattn_turbo3_centroid(low2 | (hi1 << 2)) * norm;
+    }
+    if constexpr (std::is_same_v<T, half>) {
+#pragma unroll
+        for (int l = 0; l < ne; l += 2) {
+            ((half2 *) dst)[l/2] = __floats2half2_rn(vals[l], vals[l + 1]);
+        }
+    } else {
+#pragma unroll
+        for (int l = 0; l < ne; ++l) {
+            ((float *) dst)[l] = vals[l];
+        }
+    }
+}
+
+template <typename T, int ne>
+static __device__ __forceinline__ void dequantize_V_turbo4(const void * GGML_CUDA_RESTRICT vx, void * GGML_CUDA_RESTRICT dst, const int64_t i0) {
+    const block_turbo4_0 * x = (const block_turbo4_0 *) vx;
+    const int64_t ib  = i0 / QK_TURBO4;
+    const int     off = (int) (i0 % QK_TURBO4);
+    const float norm = __half2float(x[ib].norm);
+    float vals[ne];
+#pragma unroll
+    for (int l = 0; l < ne; ++l) {
+        const int j = off + l;
+        const uint8_t idx = (x[ib].qs[j/2] >> ((j%2)*4)) & 0xF;
+        vals[l] = fattn_turbo4_centroid(idx) * norm;
+    }
+    if constexpr (std::is_same_v<T, half>) {
+#pragma unroll
+        for (int l = 0; l < ne; l += 2) {
+            ((half2 *) dst)[l/2] = __floats2half2_rn(vals[l], vals[l + 1]);
+        }
+    } else {
+#pragma unroll
+        for (int l = 0; l < ne; ++l) {
+            ((float *) dst)[l] = vals[l];
+        }
+    }
+}
+
 typedef void (*dequantize_V_t)(const void *, void *, const int64_t);
 
 template <typename T, int ne>
@@ -573,6 +640,15 @@ struct flash_attn_load_tile_dequant {
 };
 
 template <int warp_size, int nwarps, int I, int J, int stride_tile, bool oob_check, bool KV_indirection>
+struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, false, oob_check, false, KV_indirection, false, block_turbo3_0, half2> :
+    flash_attn_load_tile_dequant<warp_size, nwarps, I, J, stride_tile, oob_check, KV_indirection, block_turbo3_0, half2, 8, dequantize_V_turbo3<half, 8>> {};
+
+template <int warp_size, int nwarps, int I, int J, int stride_tile, bool oob_check, bool KV_indirection>
+struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, false, oob_check, false, KV_indirection, false, block_turbo4_0, half2> :
+    flash_attn_load_tile_dequant<warp_size, nwarps, I, J, stride_tile, oob_check, KV_indirection, block_turbo4_0, half2, 8, dequantize_V_turbo4<half, 8>> {};
+
+
+template <int warp_size, int nwarps, int I, int J, int stride_tile, bool oob_check, bool KV_indirection>
 struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, false, oob_check, false, KV_indirection, false, block_q4_0, half2> :
     flash_attn_load_tile_dequant<warp_size, nwarps, I, J, stride_tile, oob_check, KV_indirection, block_q4_0, half2, 4, dequantize_V_q4_0<half, 4>> {};
 
@@ -614,6 +690,10 @@ static __host__ __device__ auto ggml_cuda_fattn_kv_dtype() {
         return block_q4_0{};
     } else if constexpr (type == GGML_TYPE_Q8_0) {
         return block_q8_0{};
+    } else if constexpr (type == GGML_TYPE_TURBO3_0) {
+        return block_turbo3_0{};
+    } else if constexpr (type == GGML_TYPE_TURBO4_0) {
+        return block_turbo4_0{};
     } else {
         static_assert(type == -1, "bad type");
     }

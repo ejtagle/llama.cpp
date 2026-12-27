@@ -22,7 +22,7 @@
 
 static int qsa_env(const char * name) {
     const char * e = getenv(name);
-    return e != nullptr ? atoi(e) : 0;
+    return e != nullptr ? atoi(e) : 1;
 }
 
 // what every fusion here needs: the nodes i .. last run on the main stream, nothing forks or joins between them

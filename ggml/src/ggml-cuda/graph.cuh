@@ -63,9 +63,6 @@ struct ggml_cuda_graph {
         ggml_type node_src_type[GGML_MAX_SRC];
         int64_t  node_src_ne[GGML_MAX_SRC][GGML_MAX_DIMS];
         size_t   node_src_nb[GGML_MAX_SRC][GGML_MAX_DIMS];
-        // GGML_CUDA_GRAPH_STABLE: the src types, since F16 and BF16 (or Q3_K and IQ3_S) sources have the same ne and nb, so a
-        // capture for one type would match the other; zero with GGML_CUDA_GRAPH_STABLE=0, as before
-        int32_t  node_src_type[GGML_MAX_SRC];
         void *   extra_data;
     };
     std::vector<node_properties> node_props;
@@ -323,8 +320,4 @@ struct ggml_cuda_stream_context {
         return it != shexp_events.end() && it->second.is_valid() ? &it->second : nullptr;
     }
 
-    ggml_cuda_concurrent_event * fork_at(const ggml_tensor * node) {
-        auto it = concurrent_events.find(node);
-        return it != concurrent_events.end() ? &it->second : nullptr;
-    }
 };

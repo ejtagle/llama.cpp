@@ -273,6 +273,18 @@ extern "C" {
         GGML_TYPE_Q4_U    = 44, // runtime only: Q4_K blocks with one scale and one min, 134 bytes per 256 values, whole matrices of 16*n rows.
                                 // u4 q - 8 [row/16][block][values 64*j..][8 rows][4]{row, row + 8 (2 x 4 bytes of values 0-15 | 32-47), same for 16-31 | 48-63},
                                 // then {f16 d, f16 dmin} [row/16][block][row%16], then {u8 m, u8 s} [row/16][block][row%16]: w = d*s*q - dmin*m
+        // TurboQuant types remapped to the free 45..55 range to coexist with Unsloth's Q4_U at 44.
+        GGML_TYPE_TURBO2_0 = 45, // TurboQuant 2-bit KV cache: WHT + 2-bit PolarQuant (runtime-only KV type)
+        GGML_TYPE_TQ3_1S   = 46, // TurboQuant 3-bit weight: WHT-rotated 8-level Lloyd-Max, block_size=32
+        GGML_TYPE_TQ4_1S   = 47, // TurboQuant 4-bit weight: WHT-rotated 16-level Lloyd-Max, block_size=32
+        GGML_TYPE_TURBO3_0 = 48, // TurboQuant 3-bit KV cache: WHT + 3-bit PolarQuant (runtime-only KV type)
+        GGML_TYPE_Q8_CR    = 49, // Q8_0 blocks of a ConvRot-rotated tensor
+        GGML_TYPE_Q5_CR    = 50, // Q5_0 blocks of a ConvRot-rotated tensor
+        GGML_TYPE_Q6_CR    = 51, // Q6_K blocks of a ConvRot-rotated tensor
+        GGML_TYPE_TURBO4_0 = 52, // TurboQuant 4-bit KV cache: WHT + 4-bit PolarQuant (runtime-only KV type)
+        GGML_TYPE_TURBO5_0 = 53, // TurboQuant 5-bit KV cache: WHT + 5-bit PolarQuant (runtime-only KV type)
+        GGML_TYPE_TQ3_4S   = 54, // TQ3_1S indices, 6-bit half-block scales under one fp16 scale, block_size=128
+        GGML_TYPE_TURBO6_0 = 55, // TurboQuant 6-bit KV cache: WHT + 6-bit PolarQuant (runtime-only KV type)
         GGML_TYPE_PTQ1_0  = 143, // ternary, group 128
         GGML_TYPE_COUNT   = 144,
     };
@@ -337,6 +349,9 @@ extern "C" {
         GGML_FTYPE_MOSTLY_IQ1_XXS  = 41, // except 1d tensors
         GGML_FTYPE_MOSTLY_IQ1_XXXS = 42, // except 1d tensors
         GGML_FTYPE_MOSTLY_F8_E4M3 = 29, // except 1d tensors
+        GGML_FTYPE_MOSTLY_Q8_CR   = 130, // except 1d tensors
+        GGML_FTYPE_MOSTLY_Q5_CR   = 131, // except 1d tensors
+        GGML_FTYPE_MOSTLY_Q6_CR   = 132, // except 1d tensors
         GGML_FTYPE_MOSTLY_PTQ1_0  = 129, // except 1d tensors
     };
 
@@ -432,6 +447,7 @@ extern "C" {
         GGML_OP_RWKV_WKV7,
         GGML_OP_SOLVE_TRI,
         GGML_OP_GATED_DELTA_NET,
+        GGML_OP_TURBO_WHT,
         GGML_OP_LIGHTNING_INDEXER,
         GGML_OP_DSV4_HC_COMB,
         GGML_OP_DSV4_HC_PRE,
@@ -2618,6 +2634,14 @@ extern "C" {
             struct ggml_tensor  * state,
             int64_t               K),
         "use ggml_gated_delta_net_ext instead");
+
+    // TurboQuant Walsh-Hadamard Transform (O(d log d) rotation for KV cache compression)
+    GGML_API struct ggml_tensor * ggml_turbo_wht(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * a,
+            int                   direction,
+            int                   group_size,
+            struct ggml_tensor  * scale);
 
     // DSA lightning indexer
     //

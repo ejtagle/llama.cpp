@@ -949,7 +949,7 @@ static __global__ void dsv4_hc_pre_fine_f32(
 // launches the fine kernel if it is enabled for this step
 static bool dsv4_hc_pre_fine(ggml_backend_cuda_context & ctx, const float * x, const float * gate, const float * w_norm, const float * hc_scales, float * dst,
         const int64_t n_embd, const int64_t hc, const int64_t n_tokens, const bool w_norm_has_hc, const float scale, void * vy) {
-    static const bool enabled = [] { const char * env = getenv("GGML_CUDA_HC_PRE_FINE"); return env != nullptr && atoi(env) != 0; }();
+    static const bool enabled = [] { const char * env = getenv("GGML_CUDA_HC_PRE_FINE"); return env == nullptr || atoi(env) != 0; }();
     if (!enabled || n_tokens > 8 || n_embd % QK8_1 != 0) {
         return false;
     }

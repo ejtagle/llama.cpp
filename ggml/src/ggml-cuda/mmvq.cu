@@ -2991,7 +2991,7 @@ bool ggml_cuda_q8_1_once_enabled() {
 #elif defined(GGML_USE_MUSA)
     return false;
 #else
-    static const bool enabled = [] { const char * env = getenv("GGML_CUDA_Q8_1_ONCE"); return env != nullptr && atoi(env) != 0; }();
+    static const bool enabled = [] { const char * env = getenv("GGML_CUDA_Q8_1_ONCE"); return env == nullptr || atoi(env) != 0; }();
     return enabled;
 #endif
 }

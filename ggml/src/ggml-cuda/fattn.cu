@@ -1968,6 +1968,16 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
         }
     }
 
+    // TurboQuant K/V (turbo3/turbo4): only the TILE kernel is compiled for it. It reads the
+    // native blocks directly at head size 128/256, so route every case there instead of
+    // letting the generic quantized type checks below (which assume a vec template exists) decide.
+    if (K->type == GGML_TYPE_TURBO3_0 || K->type == GGML_TYPE_TURBO4_0 ||
+        V->type == GGML_TYPE_TURBO3_0 || V->type == GGML_TYPE_TURBO4_0) {
+        if (K->type == V->type && ggml_cuda_flash_attn_ext_tile_can_use_quant(cc, dst)) {
+            return BEST_FATTN_KERNEL_TILE;
+        }
+        return BEST_FATTN_KERNEL_NONE;
+    }
     if (!ggml_cuda_fattn_kv_type_supported(K->type) || !ggml_cuda_fattn_kv_type_supported(V->type)) {
         return BEST_FATTN_KERNEL_NONE;
     }

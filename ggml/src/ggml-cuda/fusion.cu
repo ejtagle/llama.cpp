@@ -1283,7 +1283,7 @@ static bool ggml_cuda_match_moe_tail(ggml_backend_cuda_context * ctx, const ggml
 // Up to 3 tokens the gate product is in the range, as in the fused MoE tail. From 4 tokens on it runs in cuBLAS, whose order of summation the fused kernel
 // cannot repeat: ggml_cuda_shexp_stream_plan puts that product next to the shared expert, off the path of the experts, and the kernel reads its value.
 bool ggml_cuda_moe_step_tail_enabled(const int device) {
-    static const bool enabled = [] { const char * env = getenv("GGML_CUDA_MOE_STEP_TAIL"); return env != nullptr && atoi(env) != 0; }();
+    static const bool enabled = [] { const char * env = getenv("GGML_CUDA_MOE_STEP_TAIL"); return env == nullptr || atoi(env) != 0; }();
     return enabled && GGML_CUDA_CC_IS_NVIDIA(ggml_cuda_info().devices[device].cc) && ggml_cuda_moe_tail_enabled();
 }
 
@@ -2658,7 +2658,7 @@ static bool ggml_hip_hc_prompt_device_ok(const int device) {
 static bool ggml_cuda_hc_step_fuse_enabled(const int cc) {
     static const int mode = []() {
         const char * env = getenv("GGML_CUDA_HC_STEP_FUSE");
-        return env != nullptr ? atoi(env) : 0;
+        return env != nullptr ? atoi(env) : 1;
     }();
     return mode > 0 && GGML_CUDA_CC_IS_NVIDIA(cc) && turing_mma_available(cc) && (mode > 1 || cc < GGML_CUDA_CC_HOPPER);
 }
@@ -3702,7 +3702,7 @@ static int ggml_cuda_try_fuse_moe_ffn_wmma(ggml_backend_cuda_context * cuda_ctx,
 // GGML_CUDA_GET_ROWS_JOIN=1: F32 row gathers over the same rows that follow each other run as one kernel. A copy, so the same bits.
 // The recurrent models gather the pending inputs of all their layers this way (LLAMA_RS_PENDING_FIRST=1).
 static int ggml_cuda_try_join_get_rows(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
-    static const bool enabled = [] { const char * env = getenv("GGML_CUDA_GET_ROWS_JOIN"); return env != nullptr && atoi(env) != 0; }();
+    static const bool enabled = [] { const char * env = getenv("GGML_CUDA_GET_ROWS_JOIN"); return env == nullptr || atoi(env) != 0; }();
     if (!enabled || cuda_ctx->curr_stream_no != 0 || !ggml_cuda_get_rows_join_supported(cgraph->nodes[i])) {
         return 0;
     }

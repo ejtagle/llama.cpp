@@ -73,7 +73,20 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
         hparams_idx.n_embd_head_v_mla_impl = model.hparams.indexer_head_size;
 
         // glm5-next caches compressor gates beside the keys and they feed a softmax, so quantized -ctk stays F16 here
-        const ggml_type type_idx = model.arch == LLM_ARCH_GLM5_NEXT && ggml_is_quantized(type_k) ? GGML_TYPE_F16 : type_k;
+        ggml_type type_idx = model.arch == LLM_ARCH_GLM5_NEXT && ggml_is_quantized(type_k) ? GGML_TYPE_F16 : type_k;
+
+        // the indexer keys are read with GET_ROWS, which has no turbo KV kernel: keep the
+        // indexer cache q4_0 while the attention cache uses the requested turbo type. q4_0 is
+        // the same size class as turbo4 (q8_0 left too little P40 headroom for the kv_rows
+        // TILE launch at 900K; master used q8_0 with output.weight on the CPU instead).
+        const bool k_is_turbo = (type_k == GGML_TYPE_TURBO2_0 || type_k == GGML_TYPE_TURBO3_0 ||
+                                 type_k == GGML_TYPE_TURBO4_0 || type_k == GGML_TYPE_TURBO5_0 ||
+                                 type_k == GGML_TYPE_TURBO6_0);
+        if (k_is_turbo && !(model.arch == LLM_ARCH_GLM5_NEXT && ggml_is_quantized(type_k))) {
+            type_idx = GGML_TYPE_Q4_0;
+            LLAMA_LOG_WARN("%s: the indexer cache has no GET_ROWS kernel for %s, using %s for it\n",
+                           __func__, ggml_type_name(type_k), ggml_type_name(type_idx));
+        }
 
         LLAMA_LOG_INFO("%s: creating indexer KV cache, size = %u cells, type = %s\n", __func__, kv_size, ggml_type_name(type_idx));
 
