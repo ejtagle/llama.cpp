@@ -775,13 +775,14 @@ Ported the Qwen4 `sel_group` change: prompts share one QSA K/V row list per
 two tokens instead of eight; decode keeps one list per token. `LLAMA_KV_ROWS_GROUP`
 still overrides the group size for A/B testing.
 
-- 4,398-token prompt, q4_0 KV, b512/ub256, 900K cache:
-  order 8 -> 2: 41.49 -> 43.24 t/s prefill;
-  reverse order 2 -> 8: 40.43 -> 41.34 t/s (second run wins in both orders).
-- Order-adjusted estimate is about +1% prefill on the P40; the main benefit
-  should grow at deeper context as more of the 8-token row-list union is wasted.
-- 4K fixed-corpus PPL after the change: turbo4 5.7730 (unchanged).
+- 4,398-token prompt, q4_0 KV, b512/ub256, 900K cache, after forcing the CMake
+  unity object to rebuild: group 8 = 45.349 t/s prefill, group 2 = 51.911 t/s
+  (+14.5%). Decode output and acceptance are unchanged.
+- 4K fixed-corpus PPL after the change (rebuilt binary): turbo4 5.7730 (unchanged).
 - New default: group 2. `LLAMA_KV_ROWS_GROUP=8` restores the old grouping.
+- Earlier update-4 numbers (41-43 t/s, about +1%) were measured against a stale
+  `llama.dll` because the MSVC unity dependency did not notice the included
+  `qwen4exp.cpp` edit; those numbers are superseded by the rebuilt result above.
 
 ### Glimmer 1.5 / DFlash2: send cap 3 (Unsloth PR #905)
 
@@ -797,16 +798,28 @@ hands the target at most N tokens. The default is now `3` when
 
 ### Dory2.0: redundant CONT removal (shan18 PR #3) — enabled
 
-The one-file change applies cleanly and was kept enabled: old 27.51 / 27.45
-t/s, new 27.48 / 27.35 t/s on the P40 (ABBA, IQ2_S/Q4_K_M path, tg64). The
-difference is inside the +/-0.19 run variance, i.e. neutral on the P40, while
-the PR author measured +3.1% (Q4_K_M) and +4.2% (Q8_0) on Apple M2. It removes
-224 CONT dispatches per token, is output-identical and costs no memory, so it
-is kept enabled by default.
+The one-file change applies cleanly and is enabled by default. After forcing
+the unity object to rebuild, P40 ABBA (IQ2_S/Q4_K_M path, tg64) is old
+27.54 / 27.59 t/s vs new 27.83 / 27.91 t/s, about +1.1%. It removes 224 CONT
+dispatches per token, is output-identical and costs no memory. The earlier
+neutral P40 numbers were from the same stale-unity problem and are superseded.
 
-The larger Unsloth PRs (#1008/#981/#982/#985/#986/#1040 for Qwen4 and
-#682/#683/#988 for DFlash2) were reviewed but are not feasible standalone
-ports yet: their patches do not apply to our upstream base and depend on
-Unsloth-only prerequisite infrastructure (q8_1_once, dsv4_hc_pre_scaled,
-adapt_last, newer DFlash2 layout and internal-op plumbing). The small
-standalone DFlash2 send-cap PR (#905) is included above.
+### DFlash2 conv fusion (Unsloth PR #682)
+
+Ported the CPU grouped-conv kernel, CUDA internal op and DFlash2 graph hook.
+The switch is now on by default; `LLAMA_DFLASH2_CONV_FUSE=0` disables it.
+
+- Glimmer 1.5 30B + DFlash2, 4,953-token prompt, 128-token reply, n-max 7:
+  ABBA off mean 27.651 t/s vs fused mean 27.787 t/s (+0.49%);
+  default-on verification: off mean 27.89 t/s vs default mean 27.98 t/s (+0.3%).
+  All four config runs of the second test overlapped in draft count and
+  acceptance (86/120); the gain is small but positive in both ABBA sets.
+- The fused path was confirmed active: all three tensors are F32 and the CUDA
+  internal op is selected; graph nodes are reduced from nine ops per conv to one.
+
+The remaining larger Unsloth PRs (#1008/#981/#982/#985/#986/#1040 for Qwen4
+and #683/#988 for DFlash2) are reviewed but not feasible standalone ports yet:
+their patches do not apply to our upstream base and depend on Unsloth-only
+prerequisite infrastructure (q8_1_once, dsv4_hc_pre_scaled, adapt_last, newer
+DFlash2 layout and internal-op plumbing). The standalone DFlash2 send-cap
+PR (#905) and conv-fusion PR (#682) are included above.
