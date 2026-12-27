@@ -877,3 +877,35 @@ patch rejects). These are part of a large Unsloth-only stack (~700 changed
 files), not small backports. DFlash2 send-cap (#905), conv-fusion (#682),
 opt-in chain-cut (#988), opt-in restricted head (#683), opt-in Qwen4 gather-join
 (#982) and enabled Qwen4 QSA step fusion (#1008) are included above.
+
+## 2026-12-27 update 5 — Unsloth-stack P40 measurements
+
+The full merge of Unsloth's `pin-set3-qsarange` branch into our master is not
+practical (conflicts across common/arg.cpp, common.h, fit, speculative, ggml.h,
+allocator/backend and many other files). With user approval I instead built
+`refs/unsloth/pin-set3-qsarange` in a separate worktree/branch and measured the
+remaining Qwen4 switches there on the P40. Build-only compatibility edits on
+that branch: remove the compute_70-only `__grid_constant__` on u4_mats (sm_61)
+and rewrite a peg-parser.h overload that hit an MSVC 2019 ICE.
+
+Qwen4-35B-A3B, q4_0 KV, 900K cache, b512/ub256, warmed ABBA:
+
+- **#981 + #985 HC fusion** (`GGML_CUDA_HC_STEP_FUSE`, `GGML_CUDA_Q8_1_ONCE`,
+  `GGML_CUDA_HC_PRE_FINE`), short decode 128 tokens:
+  off 59.702/59.760, on 60.490/60.448 t/s, mean **+1.24%**.
+- **#986 MoE tail** (`GGML_CUDA_MOE_STEP_TAIL=1`): off 59.647/59.831,
+  on 60.006/59.921 t/s, mean **+0.38%**.
+- **#982 pending gather join** (`LLAMA_RS_PENDING_FIRST=1`,
+  `GGML_CUDA_GET_ROWS_JOIN=1`): off 59.777/59.613, on 60.188/60.238 t/s,
+  mean **+0.87%**.
+- All six small-kernel switches together: off 56.86/59.84, on 60.97/60.99 t/s;
+  the first off run was cold (warm-up 4.1 vs ~16 t/s later), so the raw mean is
+  +4.5%, warm-pair estimate ~+1.9%. Outputs matched.
+- **#1040 prompt range** (`LLAMA_QSA_PROMPT_RANGE=1`), 2,828-token prompt:
+  warmed prompt off 136.24/134.81 vs on 131.19/133.79/136.45 t/s; decode
+  neutral. No clear P40 win at this shallower prompt (the PR's larger gains
+  were reported at 32K-60K).
+
+These are measurements on the Unsloth stack, not enabled in our main fork.
+Our fork remains on commit f9df724c0 with #1008 enabled by default and #982
+opt-in.
