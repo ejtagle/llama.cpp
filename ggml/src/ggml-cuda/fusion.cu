@@ -9,6 +9,7 @@
 #include "getrows.cuh"
 #include "inkling2.cuh"
 #include "internal-ops.cuh"
+#include "qsa-step.cuh"
 #include "mm.cuh"
 #include "mmq-few.cuh"
 #include "mmvf.cuh"
@@ -2366,6 +2367,13 @@ static int ggml_cuda_try_join_get_rows(ggml_backend_cuda_context * cuda_ctx, ggm
 
 
 int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+    if (int n = ggml_cuda_try_fuse_qsa_index(*cuda_ctx, cgraph, i)) {
+        return n;
+    }
+    if (int n = ggml_cuda_try_fuse_qsa_select(*cuda_ctx, cgraph, i)) {
+        return n;
+    }
+
     if (int n = ggml_cuda_try_fuse_inkling2(cuda_ctx, cgraph, i)) {
         return n;
     }

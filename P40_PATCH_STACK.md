@@ -857,11 +857,23 @@ the Qwen4/qwen35/qwen3next call sites. Added the small stream-context
   overall are neutral within noise; no default enable. The PR author's ~4%
   gain was measured together with #981 on an RTX 4090, not #982 alone on P40.
 
-The other five Qwen4 Unsloth PRs remain non-standalone: #1040 needs the
-Unsloth compact-indexer range-mask path; #1008 needs its qsa-topk/qsa-step
-indexer stack; #981/#985 need `dsv4_hc_pre_scaled` and `q8_1_once`; #986 needs
-its pre-existing `moe_tail` match infrastructure (its patch rejects). These
-are part of a large Unsloth-only stack (~700 changed files), not small
-backports. Standalone DFlash2 send-cap (#905), conv-fusion (#682), opt-in
-chain-cut (#988), opt-in restricted head (#683), and opt-in Qwen4 gather-join
-(#982) are included above.
+### Qwen4 QSA step fusion (Unsloth PR #1008) — enabled by default
+
+Ported `qsa-step.cu` / `qsa-step.cuh` and its fusion hooks
+(`GGML_CUDA_QSA_INDEX_STEP`, `GGML_CUDA_QSA_STEP_SELECT`). Both switches are
+now **on by default**; setting either env var to 0 disables it.
+
+- P40 Qwen4, q4_0 KV, 900K cache, b512/ub256, 2,828-token prompt, warmed ABBA
+  (three off runs vs three on runs): off decode mean 11.708 t/s, on 11.959 t/s
+  (+2.1%); prompt mean 59.56 vs 60.28 t/s (+1.2%). Output prefixes match.
+- The first ABBA pair gave off 11.50/11.89 vs on 11.97/12.08 t/s; the
+  default-on pair gave off 11.74 vs default 11.83. Consistent positive.
+
+The remaining Qwen4 Unsloth PRs (#1040/#981/#985/#986) are still non-standalone:
+#1040 needs the Unsloth compact-indexer range-mask path; #981/#985 need
+`dsv4_hc_pre_scaled`, `q8_1_once` and `src1_cache` infrastructure absent from
+our base; #986 needs the pre-existing `moe_tail` match infrastructure (its
+patch rejects). These are part of a large Unsloth-only stack (~700 changed
+files), not small backports. DFlash2 send-cap (#905), conv-fusion (#682),
+opt-in chain-cut (#988), opt-in restricted head (#683), opt-in Qwen4 gather-join
+(#982) and enabled Qwen4 QSA step fusion (#1008) are included above.
