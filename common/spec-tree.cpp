@@ -73,7 +73,7 @@ static int env_int(const char * name, int def) {
 }
 
 int32_t common_draft_tree_n() {
-    static const int32_t n = std::min(std::max(env_int("LLAMA_SPEC_TREE_N", 0), 0), 64);
+    static const int32_t n = std::min(std::max(env_int("LLAMA_SPEC_TREE_N", 32), 0), 64);
     return n > 1 ? n : 0;
 }
 
@@ -88,8 +88,8 @@ common_draft_tree_builder::options common_draft_tree_builder::options::from_env(
     res.fitted  = env_int("LLAMA_SPEC_TREE_FIT", 1) != 0;
     res.suffix  = env_int("LLAMA_SPEC_TREE_SFX", 1) != 0;
     if (const char * e = getenv("LLAMA_SPEC_TREE_GROW")) {
-        if (sscanf(e, "%f,%f,%f", &res.grow[0], &res.grow[1], &res.grow[2]) != 3) {
-            fprintf(stderr, "%s: LLAMA_SPEC_TREE_GROW needs three numbers\n", __func__);
+        if (sscanf(e, "%f,%f,%f,%f", &res.grow[0], &res.grow[1], &res.grow[2], &res.grow_128k) < 3) {
+            fprintf(stderr, "%s: LLAMA_SPEC_TREE_GROW needs three or four numbers\n", __func__);
             exit(1);
         }
     }
@@ -350,6 +350,12 @@ float common_draft_tree_builder::p_residual(const options & opt, const row & r, 
 common_draft_tree common_draft_tree_builder::build(const lattice & lat, const options & opt, const draw_fn & draw) const {
     int32_t N = opt.n_nodes;
 
+    float grow[3] = { opt.grow[0], opt.grow[1], opt.grow[2] };
+    if (opt.grow_128k >= 0.0f) {
+        const float x = ((float) hist.size() - 16384.0f)/(131072.0f - 16384.0f);
+        grow[0] += (opt.grow_128k - grow[0])*std::min(std::max(x, 0.0f), 1.0f);
+    }
+
     // in expansion order
     std::vector<common_draft_tree::node> nodes;
     std::vector<row>                rows;
@@ -417,7 +423,7 @@ common_draft_tree common_draft_tree_builder::build(const lattice & lat, const op
     while ((int32_t) nodes.size() < N && !queue.empty()) {
         const entry e = queue.top();
         const size_t n = nodes.size();
-        if (n % 8 == 0 && n <= 24 && e.value <= opt.grow[n/8 - 1]) {
+        if (n % 8 == 0 && n <= 24 && e.value <= grow[n/8 - 1]) {
             N = (int32_t) n;
             break;
         }

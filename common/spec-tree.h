@@ -49,6 +49,10 @@ struct common_draft_tree_builder {
         // env LLAMA_SPEC_TREE_GROW=a,b,c: a tree of 8, 16, 24 nodes only grows by 8 more if its next node is reached with more than
         // this chance. The decision is made before that node is drawn, so it does not touch the losslessness
         float   grow[3]   = { 0.01f, 0.5f, 0.8f };
+        // optional fourth LLAMA_SPEC_TREE_GROW value: the first chance at a 128k-token
+        // context, interpolated from 16k. Fewer tree nodes are worth it there because
+        // attention makes each extra node cost more.
+        float   grow_128k = -1.0f;
         int32_t depth_max = 99;
         bool    draw      = true;  // false: fixed candidates only (greedy targets)
         bool    fitted    = true;  // env LLAMA_SPEC_TREE_FIT: fitted probabilities, false: lattice softmax and a small table

@@ -909,3 +909,11 @@ Qwen4-35B-A3B, q4_0 KV, 900K cache, b512/ub256, warmed ABBA:
 These are measurements on the Unsloth stack, not enabled in our main fork.
 Our fork remains on commit f9df724c0 with #1008 enabled by default and #982
 opt-in.
+
+## update 6 - NevermindNilas/glimmer-turbo review (PR target glimmer-turbo 109555b1c7768ebc97f8bb292c87b97141e7e820)
+- Upstream claim: 1.7-2.1x on RTX 3090 (Muse Glimmer 1.5 30B INT4 + DFlash2, q8_0 KV). Its installer rejects compute capability < 8.0; the main weight path uses GPU INT4 tensor-core instructions unavailable on Pascal sm_61/P40.
+- Reviewed all six patches (turbo, w8-attn, mask-free-attn, chat-cache, multi-slot, prompt-bits): target upstream e922afc6e, do not apply to our integrated tree; none can be applied directly.
+- Portable component: the DFlash2 draft-tree algorithm was already imported into our integrated Unsloth stack (common/spec-tree.* carries the glimmer-turbo MIT attribution). We ported glimmer-turbo's newer optional 4th growth threshold (16K..128K context interpolation, grow_128k; default disabled) and enabled the measured tree default LLAMA_SPEC_TREE_N=32 (env 0 disables) with grow 0.01,0.5,0.8.
+- P40 Glimmer 1.5 UD-Q4_K_XL, DFlash2 q8_0 KV, 4953-token prompt, b512/ub256, 128 generated tokens, DraftNMax7, integration build: tree off 26.58-26.61 t/s (draft 100/183); tree on 27.32-27.40 t/s (draft 100/413). Gain +2.7% to +3.1%, not 2x.
+- Why not 2x on P40: INT4 tensor-core weight kernels (compute >=8.0), smallops/mask-free and w8-attn 3090-specific fast paths cannot run on sm_61. GLIMMER_CHAT_CACHE/multi-slot help server caching/concurrency, not decode throughput; prompt-bits changes accuracy and uses U4 path. No hardware port pursued.
+- No quality regression in this test; output comparison/draft acceptance counts unchanged in structure aside from the tree's more drafted nodes.
