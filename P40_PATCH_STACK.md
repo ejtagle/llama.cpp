@@ -826,9 +826,26 @@ P40 Glimmer 1.5 ABBA (4,953-token prompt, 128-token reply, n-max 7,
 The PR author measured +5.5% average on RTX 3090 and neutral on RTX 4090.
 Since it is neutral here it stays off by default; the env setting enables it.
 
-The remaining larger Unsloth PRs (#1008/#981/#982/#985/#986/#1040 for Qwen4
-and #683 for DFlash2) are reviewed but not feasible standalone ports yet:
+### DFlash2 restricted draft head (Unsloth PR #683) — opt-in only, P40 regression
+
+Ported the zero-copy contiguous head views, frequent-token subset selection,
+anchor skip, fast head/selector builder, context override API and per-sequence
+prompt/generation fallback. It is off by default; `LLAMA_DFLASH2_HEAD_VIEW=1`
+enables it.
+
+- Glimmer 1.5 ABBA (4,953-token prompt cache hit, 128-token replies, n-max 7,
+  `LLAMA_DFLASH2_HEAD_VIEW=0` vs `1`): baseline mean 27.833 t/s, restricted
+  head mean 27.426 t/s, -1.46%. Draft counts 86/120 vs 85/123;
+  the first 80 output characters match.
+- The path was active (draft counts and acceptance changed); the P40 loses
+  because the target verification cost remains and acceptance slipped slightly.
+- PR author measured +3.1-3.5% decode on Qwen4/RTX 5070 Ti, but that did not
+  transfer to our Glimmer/P40 setup. Keep opt-in only.
+
+The remaining larger Unsloth Qwen4 PRs (#1008/#981/#982/#985/#986/#1040) are
+reviewed but not feasible standalone ports yet:
 their patches do not apply to our upstream base and depend on Unsloth-only
 prerequisite infrastructure (q8_1_once, dsv4_hc_pre_scaled, adapt_last, newer
 DFlash2 layout and internal-op plumbing). Standalone DFlash2 send-cap (#905),
-conv-fusion (#682) and the opt-in chain-cut (#988) are included above.
+conv-fusion (#682), opt-in chain-cut (#988) and opt-in restricted head (#683)
+are included above.
