@@ -766,3 +766,37 @@ bank-free loader 20.953 / 20.924 t/s (mean 20.94), about **+1.8%**. An earlier
 tpr8-only block gave +1.5%. PPL is unchanged (turbo3 5.7878, turbo4 5.7730).
 A tpr32 variant was tested and rejected because it moved turbo4 PPL to 5.7889;
 the tpr32 path remains on the original mapping.
+
+## 2026-12-26 update 4 — model-specific PR trials
+
+### Qwen4: prompt row-list group size 2 (PR #34959)
+
+Ported the Qwen4 `sel_group` change: prompts share one QSA K/V row list per
+two tokens instead of eight; decode keeps one list per token. `LLAMA_KV_ROWS_GROUP`
+still overrides the group size for A/B testing.
+
+- 4,398-token prompt, q4_0 KV, b512/ub256, 900K cache:
+  order 8 -> 2: 41.49 -> 43.24 t/s prefill;
+  reverse order 2 -> 8: 40.43 -> 41.34 t/s (second run wins in both orders).
+- Order-adjusted estimate is about +1% prefill on the P40; the main benefit
+  should grow at deeper context as more of the 8-token row-list union is wasted.
+- 4K fixed-corpus PPL after the change: turbo4 5.7730 (unchanged).
+- New default: group 2. `LLAMA_KV_ROWS_GROUP=8` restores the old grouping.
+
+### Glimmer 1.5 / DFlash2: send cap 3 (Unsloth PR #905)
+
+Ported `LLAMA_DFLASH2_SEND_MAX`: the drafter still evaluates the full block but
+hands the target at most N tokens. The default is now `3` when
+`--spec-draft-n-max > 3`; `LLAMA_DFLASH2_SEND_MAX=0` disables the cap.
+
+- Glimmer 1.5 30B, DFlash2, 4,953-token prompt, -Predict 128, n-max 7:
+  baseline 27.80 -> 28.16 t/s in the first A/B;
+  ABBA baseline 27.54 / 27.87 (mean 27.705), capped 28.07 / 27.83 (mean 27.95), +0.9%.
+- Capped draft count 87/118 vs uncapped 101/175; the first 80 output characters match.
+- Default verification run logged the cap and measured 28.06 t/s, draft 87/118.
+
+### Dory2.0: redundant CONT removal (shan18 PR #3) — rejected
+
+The one-file change applied cleanly but was neutral/slightly slower on the P40:
+old 27.51 / 27.45 t/s, new 27.48 / 27.35 t/s (ABBA, IQ2_S/Q4_K_M path, tg64).
+Reverted, not shipped.

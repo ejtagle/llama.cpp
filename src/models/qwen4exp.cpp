@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cinttypes>
+#include <cstdlib>
 #include <cstring>
 
 // bad metadata must be catchable: GGML_ASSERT aborts the whole process
@@ -888,7 +889,14 @@ public:
         if (!cparams.flash_attn || !cparams.fused_kv_rows || !cparams.fused_top_k_mask) {
             return 0;
         }
-        return ubatch.n_tokens <= 8*ubatch.n_seqs_unq && ubatch.n_tokens <= 64 ? 1 : 8;
+        if (ubatch.n_tokens <= 8*ubatch.n_seqs_unq && ubatch.n_tokens <= 64) {
+            return 1;
+        }
+        static const char * LLAMA_KV_ROWS_GROUP = getenv("LLAMA_KV_ROWS_GROUP");
+        if (LLAMA_KV_ROWS_GROUP) {
+            return (uint32_t) std::max(1, atoi(LLAMA_KV_ROWS_GROUP));
+        }
+        return 2;
     }
 
     ggml_tensor * k_idxs        = nullptr; // I64 [n_tokens]

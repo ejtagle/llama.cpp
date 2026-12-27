@@ -1868,6 +1868,8 @@ public:
 // DFlash2: walks the lattice of the selector over the top-k candidates of the block
 struct common_speculative_impl_draft_dflash2 final : public common_speculative_impl_draft_dflash {
     int32_t selector_top_k = 0;
+    // LLAMA_DFLASH2_SEND_MAX=N: draft the whole trained block but send at most N tokens to the target.
+    int32_t send_max = 0;
 
     // probabilistic drafting: one generator per sequence and the seed it was last seeded with (-1: reseed)
     std::vector<std::mt19937> dflash2_rng;
@@ -1887,6 +1889,16 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
             /* .dev_features     = */ true,
             /* .nextn_masked     = */ false,
         });
+        if (const char * env = getenv("LLAMA_DFLASH2_SEND_MAX")) {
+            send_max = std::max(0, atoi(env));
+            LOG_WRN("%s: LLAMA_DFLASH2_SEND_MAX=%d: blocks of %d tokens, at most %d go to the target\n", __func__,
+                    send_max, this->params.n_max, send_max > 0 ? std::min(send_max, this->params.n_max) : this->params.n_max);
+        } else if (this->params.n_max > 3) {
+            // P40 measurement: truncating the full block to its best three tokens gives a small
+            // decode win. Set LLAMA_DFLASH2_SEND_MAX=0 to restore the uncapped behaviour.
+            send_max = 3;
+            LOG_WRN("%s: default DFlash2 send cap 3 (use LLAMA_DFLASH2_SEND_MAX=0 to disable)\n", __func__);
+        }
         if (use_full_block) {
             LOG_INF("%s: full-block draft geometry: block_size=%d, max returned prefix=%d\n",
                     __func__, block_size, this->params.n_max);
@@ -2024,6 +2036,9 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                     }
                 }
                 result.push_back((llama_token) row[predecessor]);
+                if (send_max > 0 && (int32_t) result.size() >= send_max) {
+                    break;
+                }
             }
 
             if (result.size() < (size_t) params.n_min) {
