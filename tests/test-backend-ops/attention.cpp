@@ -3977,6 +3977,16 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
         }
     }
 
+    for (int kv : { 255, 256 }) {
+        for (int bs : { 2, 3, 4, 6 }) {
+            for (auto [ns, nm] : { std::pair{1, 1}, std::pair{4, 1} }) {
+                for (ggml_type type_K : {GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_F8_E4M3, GGML_TYPE_Q8_0}) {
+                    test_cases.emplace_back(new test_lightning_indexer(128, 4, kv, bs, ns, nm, type_K));
+                }
+            }
+        }
+    }
+
     // Compact I32 [2, nb] [lo, hi) range mask across tile (nh=4, nb>=8), vec (nb<8), and mma (nh=16/32/64) paths.
     for (int nh : { 4, 16, 32, 64 }) {
         for (int bs : { 1, 7, 8, 33 }) {
@@ -4329,6 +4339,12 @@ void add_perf_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
             for (ggml_type type_K : { GGML_TYPE_F32, GGML_TYPE_F16 }) {
                 test_cases.emplace_back(new test_lightning_indexer(128, 4, kv, bs, 1, 1, type_K));
             }
+        }
+    }
+
+    for (int kv : { 4096, 65536 }) {
+        for (int bs : { 2, 3, 4, 6 }) {
+            test_cases.emplace_back(new test_lightning_indexer(128, 4, kv, bs, 1, 1, GGML_TYPE_F32));
         }
     }
 
