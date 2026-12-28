@@ -195,8 +195,21 @@ static void build_dflash2_selector(llm_graph_context & g, const llama_model & mo
 
     ggml_tensor * candidates  = ggml_top_k(ctx0, res->t_logits, top_k);
     ggml_tensor * logits_rows = ggml_reshape_3d(ctx0, res->t_logits, 1, res->t_logits->ne[0], n_tokens);
-    ggml_tensor * unary       = ggml_reshape_2d(ctx0,
-            ggml_get_rows(ctx0, logits_rows, candidates), top_k, n_tokens);
+    ggml_tensor * unary_rows  = ggml_get_rows(ctx0, logits_rows, candidates);
+    ggml_tensor * unary       = ggml_reshape_2d(ctx0, unary_rows, top_k, n_tokens);
+
+    // gather on the device of the lm head, then only the top-k values are copied when the selector is on another device
+    if (const ggml_tensor * lm_head = llama_model_dflash::get_lm_head(g, model); lm_head->buffer) {
+        ggml_backend_dev_t dev_head = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(lm_head->buffer));
+        for (int i = 0; i < ggml_backend_sched_get_n_backends(g.sched); ++i) {
+            ggml_backend_t backend = ggml_backend_sched_get_backend(g.sched, i);
+            if (ggml_backend_get_device(backend) == dev_head) {
+                ggml_backend_sched_set_tensor_backend(g.sched, candidates, backend);
+                ggml_backend_sched_set_tensor_backend(g.sched, unary_rows, backend);
+                break;
+            }
+        }
+    }
     ggml_tensor * gate        = g.build_lora_mm(model.dflash_selector_hidden, res->t_embd);
 
     // Everything below indexes [.., tokens_per_block, n_blocks]: the block
@@ -658,15 +671,22 @@ llama_model_dflash::graph_dflash2::graph_dflash2(const llm_graph_params & params
         return;
     }
 
-    ggml_tensor * inp_tokens = build_inp_tokens();
-    ggml_tensor * cur        = build_layers(inp_tokens);
+    const bool is_block = ubatch.n_seqs_unq > 0 &&
+            n_tokens % ubatch.n_seqs_unq == 0 &&
+            n_tokens <= (int64_t) hparams.dflash_block_size * ubatch.n_seqs_unq;
 
-    if (dflash2_head_view_enabled()) {
+    ggml_tensor * inp_tokens  = build_inp_tokens();
+    ggml_tensor * inp_out_ids = is_block ? nullptr : build_inp_out_ids();
+    ggml_tensor * cur         = build_layers(inp_tokens, inp_out_ids);
+
+    if (is_block && dflash2_head_view_enabled()) {
         build_dflash2_head_and_selector_fast(*this, static_cast<const llama_model_dflash &>(model), cur, inp_tokens);
         return;
     }
 
     build_logits(cur);
 
-    build_dflash2_selector(*this, model, inp_tokens);
+    if (is_block) {
+        build_dflash2_selector(*this, model, inp_tokens);
+    }
 }

@@ -363,6 +363,8 @@ struct common_params_speculative_draft {
 
     bool probabilistic = false; // sample the draft and verify by rejection, instead of argmax and match
 
+    bool full_block = false; // DFlash2: keep the trained full draft block geometry and truncate only the returned prefix (default: off)
+
     bool adaptive = false; // DFlash2: pick the draft length per sequence in [2, n_max] from its recent acceptance
 
     common_params_model mparams;

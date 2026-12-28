@@ -4622,6 +4622,13 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_P_MIN"));
     add_opt(common_arg(
+        {"--spec-draft-full-block"},
+        "keep the trained full draft block geometry for DFlash2 draft models and truncate only the returned draft prefix to --spec-draft-n-max (default: false)",
+        [](common_params & params) {
+            params.speculative.draft.full_block = true;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_FULL_BLOCK"));
+    add_opt(common_arg(
         {"--spec-draft-adaptive"},
         string_format("DFlash2: choose the draft length per sequence in [2, --spec-draft-n-max] from its recent acceptance, "
                       "changing it only every few rounds (default: %s; env LLAMA_DFLASH2_ADAPT=0 turns it off)",
