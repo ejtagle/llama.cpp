@@ -327,9 +327,34 @@ static void launch_mask_to_sparse_indices(
         const ggml_tensor * mask, int32_t * indices, int32_t * counts, const int32_t n_queries, const int32_t ncols1, const int32_t n_kv_max,
         const int64_t s31, const int64_t s33, const dim3 blocks_num, cudaStream_t stream) {
     const ggml_cuda_kernel_launch_params launch_params(blocks_num, dim3(nthreads, 1, 1), 0, stream);
-    const auto kernel = ncols1 == 1       ? flash_attn_mask_to_sparse_indices<1, false, aligned, nthreads> :
-                        n_queries % 8 != 0 ? flash_attn_mask_to_sparse_indices<8, true,  aligned, nthreads> :
-                                             flash_attn_mask_to_sparse_indices<8, false, aligned, nthreads>;
+    const bool oob = n_queries % ncols1 != 0;
+    using compact_mask_kernel_t = decltype(&flash_attn_mask_to_sparse_indices<1, false, aligned, nthreads>);
+    compact_mask_kernel_t kernel = nullptr;
+    switch (ncols1) {
+        case 1:
+            kernel = flash_attn_mask_to_sparse_indices<1, false, aligned, nthreads>;
+            break;
+        case 2:
+            if constexpr (nthreads <= 512) {
+                kernel = oob ? flash_attn_mask_to_sparse_indices<2, true,  aligned, nthreads>
+                             : flash_attn_mask_to_sparse_indices<2, false, aligned, nthreads>;
+                break;
+            }
+            GGML_ABORT("ncols1=2 uses nthreads <= 512");
+        case 4:
+            if constexpr (nthreads <= 512) {
+                kernel = oob ? flash_attn_mask_to_sparse_indices<4, true,  aligned, nthreads>
+                             : flash_attn_mask_to_sparse_indices<4, false, aligned, nthreads>;
+                break;
+            }
+            GGML_ABORT("ncols1=4 uses nthreads <= 512");
+        case 8:
+            kernel = oob ? flash_attn_mask_to_sparse_indices<8, true,  aligned, nthreads>
+                         : flash_attn_mask_to_sparse_indices<8, false, aligned, nthreads>;
+            break;
+        default:
+            GGML_ABORT("unsupported ncols1 for sparse mask compaction");
+    }
     ggml_cuda_kernel_launch(kernel, launch_params,
         (const half *) mask->data, indices, counts, int(mask->ne[0]), n_queries, n_kv_max, s31, s33);
     CUDA_CHECK(cudaGetLastError());
@@ -343,7 +368,7 @@ static void launch_mask_to_sparse_indices(
     const int64_t cpt = flash_attn_mask_to_sparse_indices_cpt(ncols1);
     if (mask->ne[0] <= 256*cpt) {
         launch_mask_to_sparse_indices<aligned, 256>(mask, indices, counts, n_queries, ncols1, n_kv_max, s31, s33, blocks_num, stream);
-    } else if (mask->ne[0] <= 512*cpt) {
+    } else if (mask->ne[0] <= 512*cpt || ncols1 == 2 || ncols1 == 4) {
         launch_mask_to_sparse_indices<aligned, 512>(mask, indices, counts, n_queries, ncols1, n_kv_max, s31, s33, blocks_num, stream);
     } else {
         launch_mask_to_sparse_indices<aligned, 1024>(mask, indices, counts, n_queries, ncols1, n_kv_max, s31, s33, blocks_num, stream);
@@ -707,7 +732,7 @@ void ggml_cuda_flash_attn_ext_compact_mask(
     }
     const int64_t s31 = mask->nb[1] / sizeof(half);
     const int64_t s33 = mask->nb[3] / sizeof(half);
-    GGML_ASSERT(ncols1 == 1 || ncols1 == 8);
+    GGML_ASSERT(ncols1 == 1 || ncols1 == 2 || ncols1 == 4 || ncols1 == 8);
 
     const int ne30 = int(mask->ne[0]);
     if (chunk_counts != nullptr && ne30 >= FATTN_COMPACT_MASK_MIN_NE && ggml_cuda_fattn_compact_chunks_enabled()) {
@@ -717,15 +742,34 @@ void ggml_cuda_flash_attn_ext_compact_mask(
         const ggml_cuda_kernel_launch_params launch_params(dim3(n_chunks, n_groups, mask->ne[3]), dim3(256, 1, 1), 0, stream);
 
         const bool vec = s31 % 8 == 0 && s33 % 8 == 0 && (uintptr_t) mask->data % sizeof(int4) == 0;
-        const auto count_kernel = ncols1 == 1        ? (vec ? flash_attn_mask_count_chunks<1, false, true> : flash_attn_mask_count_chunks<1, false, false>) :
-                                  n_queries % 8 != 0 ? (vec ? flash_attn_mask_count_chunks<8, true,  true> : flash_attn_mask_count_chunks<8, true,  false>) :
-                                                       (vec ? flash_attn_mask_count_chunks<8, false, true> : flash_attn_mask_count_chunks<8, false, false>);
+        const bool oob = n_queries % ncols1 != 0;
+        using count_chunks_kernel_t = decltype(&flash_attn_mask_count_chunks<1, false, false>);
+        count_chunks_kernel_t count_kernel = nullptr;
+        switch (ncols1) {
+            case 1: count_kernel = vec ? flash_attn_mask_count_chunks<1, false, true> : flash_attn_mask_count_chunks<1, false, false>; break;
+            case 2: count_kernel = oob ? (vec ? flash_attn_mask_count_chunks<2, true,  true> : flash_attn_mask_count_chunks<2, true,  false>)
+                                       : (vec ? flash_attn_mask_count_chunks<2, false, true> : flash_attn_mask_count_chunks<2, false, false>); break;
+            case 4: count_kernel = oob ? (vec ? flash_attn_mask_count_chunks<4, true,  true> : flash_attn_mask_count_chunks<4, true,  false>)
+                                       : (vec ? flash_attn_mask_count_chunks<4, false, true> : flash_attn_mask_count_chunks<4, false, false>); break;
+            case 8: count_kernel = oob ? (vec ? flash_attn_mask_count_chunks<8, true,  true> : flash_attn_mask_count_chunks<8, true,  false>)
+                                       : (vec ? flash_attn_mask_count_chunks<8, false, true> : flash_attn_mask_count_chunks<8, false, false>); break;
+            default: GGML_ABORT("unsupported ncols1 for chunked sparse mask count");
+        }
         ggml_cuda_kernel_launch(count_kernel, launch_params,
             (const half *) mask->data, chunk_counts, ne30, n_queries, chunk_size, s31, s33);
 
-        const auto compact_kernel = ncols1 == 1        ? (vec ? flash_attn_mask_compact_chunks<1, false, true> : flash_attn_mask_compact_chunks<1, false, false>) :
-                                    n_queries % 8 != 0 ? (vec ? flash_attn_mask_compact_chunks<8, true,  true> : flash_attn_mask_compact_chunks<8, true,  false>) :
-                                                         (vec ? flash_attn_mask_compact_chunks<8, false, true> : flash_attn_mask_compact_chunks<8, false, false>);
+        using compact_chunks_kernel_t = decltype(&flash_attn_mask_compact_chunks<1, false, false>);
+        compact_chunks_kernel_t compact_kernel = nullptr;
+        switch (ncols1) {
+            case 1: compact_kernel = vec ? flash_attn_mask_compact_chunks<1, false, true> : flash_attn_mask_compact_chunks<1, false, false>; break;
+            case 2: compact_kernel = oob ? (vec ? flash_attn_mask_compact_chunks<2, true,  true> : flash_attn_mask_compact_chunks<2, true,  false>)
+                                         : (vec ? flash_attn_mask_compact_chunks<2, false, true> : flash_attn_mask_compact_chunks<2, false, false>); break;
+            case 4: compact_kernel = oob ? (vec ? flash_attn_mask_compact_chunks<4, true,  true> : flash_attn_mask_compact_chunks<4, true,  false>)
+                                         : (vec ? flash_attn_mask_compact_chunks<4, false, true> : flash_attn_mask_compact_chunks<4, false, false>); break;
+            case 8: compact_kernel = oob ? (vec ? flash_attn_mask_compact_chunks<8, true,  true> : flash_attn_mask_compact_chunks<8, true,  false>)
+                                         : (vec ? flash_attn_mask_compact_chunks<8, false, true> : flash_attn_mask_compact_chunks<8, false, false>); break;
+            default: GGML_ABORT("unsupported ncols1 for chunked sparse mask compact");
+        }
         ggml_cuda_kernel_launch(compact_kernel, launch_params,
             (const half *) mask->data, indices, counts, chunk_counts, ne30, n_queries, n_kv_max, chunk_size, s31, s33);
         CUDA_CHECK(cudaGetLastError());
@@ -734,7 +778,7 @@ void ggml_cuda_flash_attn_ext_compact_mask(
 
     const dim3 blocks_num((n_queries + ncols1 - 1)/ncols1, mask->ne[3], 1);
     // the last group of queries is partial only if ncols1 does not divide n_queries
-    GGML_ASSERT(ncols1 == 1 || ncols1 == 8);
+    GGML_ASSERT(ncols1 == 1 || ncols1 == 2 || ncols1 == 4 || ncols1 == 8);
 
     if (mask->ne[0] % 8 == 0 && s31 % 8 == 0 && s33 % 8 == 0 && (uintptr_t) mask->data % 16 == 0) {
         launch_mask_to_sparse_indices<true>(mask, indices, counts, n_queries, ncols1, n_kv_max, s31, s33, blocks_num, stream);
@@ -1600,6 +1644,68 @@ static fattn_vec_case_t ggml_cuda_get_fattn_vec_case(const ggml_tensor * dst) {
     return ggml_cuda_get_fattn_vec_case(dst->src[0]->ne[0], type_K, type_V);
 }
 
+// Runtime opt-out for A/B testing: GGML_CUDA_FA_DP4A=0 keeps the upstream vec_q/tile paths.
+static bool ggml_cuda_sm61_fa_dp4a_enabled() {
+    static const bool enabled = [] {
+        const char * e = getenv("GGML_CUDA_FA_DP4A");
+        return e == nullptr || *e == '\0' || atoi(e) != 0;
+    }();
+    return enabled;
+}
+
+// Whether the native sm_61 dp4a FlashAttention path in fattn-vec.cuh will handle this call.
+// Keep in sync with the branch there: the newer q8_0/q4_0 decode kernel must not take these calls.
+bool ggml_cuda_fattn_dp4a_sm61_eligible(const int device, const ggml_tensor * dst) {
+    if (!ggml_cuda_sm61_fa_dp4a_enabled()) {
+        return false;
+    }
+    const ggml_tensor * Q    = dst->src[0];
+    const ggml_tensor * K    = dst->src[1];
+    const ggml_tensor * V    = dst->src[2];
+    const ggml_tensor * mask = dst->src[3];
+
+    const auto is_dp4a_type = [](const ggml_type type) {
+        return type == GGML_TYPE_Q8_0 || type == GGML_TYPE_Q4_0 || type == GGML_TYPE_Q4_1;
+    };
+
+    const int cc = ggml_cuda_info().devices[device].cc;
+    if (!GGML_CUDA_CC_IS_NVIDIA(cc) || cc != GGML_CUDA_CC_DP4A) {
+        return false;
+    }
+    if ((Q->ne[0] != 128 && Q->ne[0] != 256) || !is_dp4a_type(K->type) || !is_dp4a_type(V->type)) {
+        return false;
+    }
+    if (dst->src[5] || ggml_flash_attn_ext_bias_is_indexed(dst)) {
+        return false;
+    }
+
+    float max_bias = 0.0f;
+    memcpy(&max_bias, (const float *) dst->op_params + 1, sizeof(float));
+    const int gqa_ratio = Q->ne[2] / K->ne[2];
+    bool kv_mask_aligned = mask && mask->ne[2] == 1 && max_bias == 0.0f && K->ne[1] % FATTN_KQ_STRIDE == 0;
+    if (kv_mask_aligned) {
+        for (const ggml_tensor * t : {Q, K, V, mask}) {
+            if (t == nullptr || ggml_is_quantized(t->type)) {
+                continue;
+            }
+            for (size_t i = 1; i < GGML_MAX_DIMS; ++i) {
+                if (t->nb[i] % 16 != 0) {
+                    kv_mask_aligned = false;
+                    break;
+                }
+            }
+        }
+    }
+    const int32_t n_kv_max = ggml_get_op_params_i32(dst, 4);
+    const bool prefer_stock_vec_short_kv =
+        Q->ne[0] == 128 && Q->ne[1] == 1 && n_kv_max <= 0 &&
+        (K->ne[1] <= 512 || (K->ne[2] <= 2 && K->ne[1] <= 1024));
+    const bool gqa_opt_applies = !prefer_stock_vec_short_kv && gqa_ratio >= 2 && kv_mask_aligned;
+
+    return (gqa_opt_applies && gqa_ratio % 2 == 0) ||
+           (!prefer_stock_vec_short_kv && gqa_ratio == 1 && kv_mask_aligned && Q->ne[1] >= 3);
+}
+
 static void ggml_cuda_flash_attn_ext_vec(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
 #if defined(FLASH_ATTN_AVAILABLE) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
     if (ggml_cuda_fattn_kv_resident_gather_dispatch(ctx, dst, true)) {
@@ -2205,7 +2311,49 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
                 }
             }
         } else {
-            if (Q->ne[1] <= 2) {
+            const int32_t n_kv_max = ggml_get_op_params_i32(dst, 4);
+            float logit_softcap = 0.0f;
+            memcpy(&logit_softcap, (const float *) KQV->op_params + 2, sizeof(float));
+            const bool sparse_4col_applies = logit_softcap == 0.0f && mask &&
+                mask->ne[0] == n_kv && mask->ne[1] >= Q->ne[1] && mask->ne[2] == 1 &&
+                !dst->src[5] && max_bias == 0.0f && n_kv_max > 0 &&
+                4 * int64_t(n_kv_max) <= n_kv / 2;
+            const bool dp4a_sm61_supported = ggml_cuda_sm61_fa_dp4a_enabled() &&
+                GGML_CUDA_CC_IS_NVIDIA(cc) && cc == GGML_CUDA_CC_DP4A &&
+                !bias_indexed && !kv_rows &&
+                (Q->ne[0] == 128 || Q->ne[0] == 256) &&
+                (K->type == GGML_TYPE_Q8_0 || K->type == GGML_TYPE_Q4_0 || K->type == GGML_TYPE_Q4_1) &&
+                (V->type == GGML_TYPE_Q8_0 || V->type == GGML_TYPE_Q4_0 || V->type == GGML_TYPE_Q4_1) &&
+                ggml_cuda_get_fattn_vec_case(Q->ne[0], K->type, V->type) != nullptr;
+            bool dp4a_sm61_prefer_vec = false;
+            if (dp4a_sm61_supported && Q->ne[1] <= 8) {
+                if (Q->ne[1] <= 2) {
+                    dp4a_sm61_prefer_vec = true;
+                } else {
+                    const bool gqa1_eligible = gqa_ratio == 1 && mask && mask->ne[2] == 1 && max_bias == 0.0f;
+                    if (gqa_opt_applies || gqa1_eligible) {
+                        const bool tile_quant = ggml_cuda_flash_attn_ext_tile_can_use_quant(cc, dst);
+                        if (sparse_4col_applies) {
+                            dp4a_sm61_prefer_vec = true;
+                        } else if (!tile_quant) {
+                            if (Q->ne[1] <= 4) {
+                                dp4a_sm61_prefer_vec = !(Q->ne[0] == 128 && (gqa_ratio % 8 == 0) && (n_kv <= 512 || n_kv > 2048));
+                            } else {
+                                dp4a_sm61_prefer_vec = !(n_kv > 2048 && (Q->ne[0] == 128 || K->ne[2] <= 2 || gqa_ratio % 8 == 0));
+                            }
+                        } else if (Q->ne[0] == 256) {
+                            if (Q->ne[1] <= 4) {
+                                dp4a_sm61_prefer_vec = n_kv > 256 &&
+                                    (gqa_ratio <= 4 || (gqa_ratio <= 8 && n_kv <= 2048) || n_kv <= 1024);
+                            } else {
+                                dp4a_sm61_prefer_vec = gqa_ratio <= 4 &&
+                                    ((K->type == GGML_TYPE_Q4_0 && n_kv <= 4096) || (n_kv <= 1024 && Q->ne[1] >= 7));
+                            }
+                        }
+                    }
+                }
+            }
+            if (Q->ne[1] <= 2 || dp4a_sm61_prefer_vec) {
                 return BEST_FATTN_KERNEL_VEC;
             }
         }

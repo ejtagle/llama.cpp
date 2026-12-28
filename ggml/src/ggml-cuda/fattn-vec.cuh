@@ -654,6 +654,8 @@ void ggml_cuda_flash_attn_ext_vec_case_impl(ggml_backend_cuda_context & ctx, ggm
     launch_fattn<D, ncols1, ncols2, char, char>(ctx, dst, fattn_kernel, nwarps, nbytes_shared, D, need_f16_K, need_f16_V, false, false);
 }
 
+#include "fattn-dp4a-sm61.cuh"
+
 // Number of Q heads per block that share one K/V head for single token decoding with a quantized K/V cache.
 // K/V data is then loaded and dequantized once for all of these heads.
 static int ggml_cuda_fattn_vec_get_ncols2(const ggml_tensor * dst) {
@@ -705,6 +707,67 @@ static int ggml_cuda_fattn_vec_get_ncols2(const ggml_tensor * dst) {
 
 template <int D, ggml_type type_K, ggml_type type_V>
 void ggml_cuda_flash_attn_ext_vec_case(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    if constexpr ((D == 128 || D == 256) &&
+            (type_K == GGML_TYPE_Q8_0 || type_K == GGML_TYPE_Q4_0 || type_K == GGML_TYPE_Q4_1) &&
+            (type_V == GGML_TYPE_Q8_0 || type_V == GGML_TYPE_Q4_0 || type_V == GGML_TYPE_Q4_1)) {
+        const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
+        if (cc == GGML_CUDA_CC_DP4A && !dst->src[5] && !ggml_flash_attn_ext_bias_is_indexed(dst)) {
+            const ggml_tensor * Q    = dst->src[0];
+            const ggml_tensor * K    = dst->src[1];
+            const ggml_tensor * V    = dst->src[2];
+            const ggml_tensor * mask = dst->src[3];
+            float max_bias      = 0.0f;
+            float logit_softcap = 0.0f;
+            memcpy(&max_bias,      (const float *) dst->op_params + 1, sizeof(float));
+            memcpy(&logit_softcap, (const float *) dst->op_params + 2, sizeof(float));
+            const int gqa_ratio = Q->ne[2] / K->ne[2];
+            bool kv_mask_aligned = mask && mask->ne[2] == 1 && max_bias == 0.0f && K->ne[1] % FATTN_KQ_STRIDE == 0;
+            if (kv_mask_aligned) {
+                for (const ggml_tensor * t : {Q, K, V, mask}) {
+                    if (t == nullptr || ggml_is_quantized(t->type)) {
+                        continue;
+                    }
+                    for (size_t i = 1; i < GGML_MAX_DIMS; ++i) {
+                        if (t->nb[i] % 16 != 0) {
+                            kv_mask_aligned = false;
+                            break;
+                        }
+                    }
+                }
+            }
+            const int32_t n_kv_max = ggml_get_op_params_i32(dst, 4);
+            const bool prefer_stock_vec_short_kv =
+                D == 128 && Q->ne[1] == 1 && n_kv_max <= 0 &&
+                (K->ne[1] <= 512 || (K->ne[2] <= 2 && K->ne[1] <= 1024));
+            const bool gqa_opt_applies = !prefer_stock_vec_short_kv && gqa_ratio >= 2 && kv_mask_aligned;
+            if (gqa_opt_applies && gqa_ratio % 4 == 0) {
+                if (Q->ne[1] == 1) {
+                    ggml_cuda_flash_attn_ext_dp4a_sm61_launch<D, 1, 4, type_K, type_V>(ctx, dst, logit_softcap);
+                    return;
+                } else if (Q->ne[1] == 2) {
+                    ggml_cuda_flash_attn_ext_dp4a_sm61_launch<D, 2, 4, type_K, type_V>(ctx, dst, logit_softcap);
+                    return;
+                } else {
+                    ggml_cuda_flash_attn_ext_dp4a_sm61_launch<D, 4, 4, type_K, type_V>(ctx, dst, logit_softcap);
+                    return;
+                }
+            }
+            if (gqa_opt_applies && gqa_ratio % 2 == 0) {
+                if (Q->ne[1] <= 2) {
+                    ggml_cuda_flash_attn_ext_dp4a_sm61_launch<D, 2, 2, type_K, type_V>(ctx, dst, logit_softcap);
+                    return;
+                } else {
+                    ggml_cuda_flash_attn_ext_dp4a_sm61_launch<D, 4, 2, type_K, type_V>(ctx, dst, logit_softcap);
+                    return;
+                }
+            }
+            if (!prefer_stock_vec_short_kv && gqa_ratio == 1 && kv_mask_aligned && Q->ne[1] >= 3) {
+                ggml_cuda_flash_attn_ext_dp4a_sm61_launch<D, 4, 1, type_K, type_V>(ctx, dst, logit_softcap);
+                return;
+            }
+        }
+    }
+
     const ggml_tensor * KQV = dst;
     const ggml_tensor * Q   = dst->src[0];
 

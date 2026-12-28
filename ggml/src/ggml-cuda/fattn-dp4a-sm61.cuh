@@ -1,7 +1,12 @@
 #pragma once
 
-#include "common.cuh"
+#include "common-arch.cuh"
+#include "common-context.cuh"
+#include "common-launch.cuh"
+#include "common-reduce.cuh"
+#include "common-math.cuh"
 #include "fattn-common.cuh"
+#include "fattn-vec-quant.cuh"
 
 template <ggml_type type>
 static constexpr __device__ int ggml_cuda_fattn_dp4a_row_bytes(const int D) {
@@ -77,7 +82,7 @@ static __global__ void flash_attn_ext_dp4a_sm61(
                             const int32_t ne31, const int32_t ne32, const int32_t ne33,
                             const int32_t s31,  const int64_t s32,  const int64_t s33,
         const fattn_bias_indexed bias) {
-#if defined(FLASH_ATTN_AVAILABLE) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == GGML_CUDA_CC_DP4A
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && defined(FLASH_ATTN_AVAILABLE) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == GGML_CUDA_CC_DP4A
     GGML_UNUSED_VARS(KV_rows_ptr, ne00, ne03, ne10, ne13, ne31, bias);
 
     static_assert(D == 128 || D == 256, "dp4a sm_61 FA requires D in {128, 256}");
@@ -89,7 +94,7 @@ static __global__ void flash_attn_ext_dp4a_sm61(
     static_assert(ncols >= nwarps && ncols % nwarps == 0, "ncols must be a multiple of nwarps");
     constexpr int cpw      = ncols / nwarps;
     static_assert(cpw <= ncols2, "warp must map to a single query token index");
-    constexpr int nbatch_fa = WARP_SIZE; // 32
+    constexpr int nbatch_fa = WARP_SIZE;
 
     constexpr int K_row_bytes    = ggml_cuda_fattn_dp4a_row_bytes<type_K>(D);
     constexpr int V_row_bytes    = ggml_cuda_fattn_dp4a_row_bytes<type_V>(D);
@@ -142,7 +147,6 @@ static __global__ void flash_attn_ext_dp4a_sm61(
         KQ_sum[jc0] = 0.0f;
     }
 
-    // Quantize warp's Q columns to Q8_1 and hold directly in registers:
     {
         int    * tmp_q_i32 = (int    *) (KV_smem + threadIdx.y * q_smem_stride);
         float2 * tmp_q_ds  = (float2 *) (tmp_q_i32 + q_q8_words);
@@ -381,8 +385,12 @@ static __global__ void flash_attn_ext_dp4a_sm61(
               s21,  s22,  s23,
               ne31, ne32, ne33,
               s31,  s32,  s33, bias);
+#if defined(GGML_USE_HIP)
+    __builtin_trap();
+#else
     NO_DEVICE_CODE;
-#endif // defined(FLASH_ATTN_AVAILABLE) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == GGML_CUDA_CC_DP4A
+#endif
+#endif
 }
 
 template <int D, int ncols1, int ncols2, ggml_type type_K, ggml_type type_V>

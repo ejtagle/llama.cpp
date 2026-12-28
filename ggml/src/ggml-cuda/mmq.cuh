@@ -307,13 +307,21 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
     float sum[J*I / (nwarps*warp_size)] = {0.0f};
 
     constexpr int sz = sizeof(block_q8_1_mmq) / sizeof(int);
+    constexpr int nthreads_y = nwarps * warp_size;
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 610
+    constexpr int y1_regs_n  = (J * MMQ_TILE_Y_K + nthreads_y - 1) / nthreads_y;
+    constexpr bool use_y1_prefetch =
+        !fallback && (
+            (type == GGML_TYPE_Q6_K && J >= 40) ||
+            ((type == GGML_TYPE_IQ3_XXS || type == GGML_TYPE_TQ1_0) && J >= 64));
+#endif
 
     for (int kb0 = kb0_start; kb0 < kb0_stop; kb0 += blocks_per_iter) {
         load_tiles(x, x_gate, tile_x, offset_x + kb0, tile_x_i_max, stride_row_x);
         {
             const int * by0 = y + ncols_y * (kb0 * qk / ne_block) * sz;
 #pragma unroll
-            for (int l0 = 0; l0 < J * MMQ_TILE_Y_K; l0 += nwarps * warp_size) {
+            for (int l0 = 0; l0 < J * MMQ_TILE_Y_K; l0 += nthreads_y) {
                 int l = l0 + threadIdx.y*warp_size + threadIdx.x;
 
                 tile_y[l] = by0[l];
@@ -322,10 +330,40 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
 
         __syncthreads();
 
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 610
+        int y1_reg[use_y1_prefetch ? y1_regs_n : 1];
+        if constexpr (use_y1_prefetch) {
+            const int * by1 = y + ncols_y * ((kb0 * qk / ne_block) * sz + sz);
+#pragma unroll
+            for (int l0 = 0; l0 < J * MMQ_TILE_Y_K; l0 += nthreads_y) {
+                int l = l0 + threadIdx.y*warp_size + threadIdx.x;
+                y1_reg[l0 / nthreads_y] = by1[l];
+            }
+        }
+#endif
+
         MMQ_VEC_DOT(0);
 
         __syncthreads();
 
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 610
+        if constexpr (use_y1_prefetch) {
+#pragma unroll
+            for (int l0 = 0; l0 < J * MMQ_TILE_Y_K; l0 += nthreads_y) {
+                int l = l0 + threadIdx.y*warp_size + threadIdx.x;
+
+                tile_y[l] = y1_reg[l0 / nthreads_y];
+            }
+        } else {
+            const int * by0 = y + ncols_y * ((kb0 * qk / ne_block) * sz + sz);
+#pragma unroll
+            for (int l0 = 0; l0 < J * MMQ_TILE_Y_K; l0 += nwarps * warp_size) {
+                int l = l0 + threadIdx.y*warp_size + threadIdx.x;
+
+                tile_y[l] = by0[l];
+            }
+        }
+#else
         {
             const int * by0 = y + ncols_y * ((kb0 * qk / ne_block) * sz + sz);
 #pragma unroll
@@ -335,6 +373,7 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
                 tile_y[l] = by0[l];
             }
         }
+#endif
 
         __syncthreads();
 

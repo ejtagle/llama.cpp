@@ -65,6 +65,10 @@ bool ggml_cuda_fattn_vec_q_supported(const int device, const ggml_tensor * dst) 
     const auto aligned = [](const ggml_tensor * t) {
         return (uintptr_t) t->data % 4 == 0 && t->nb[1] % 4 == 0 && t->nb[2] % 4 == 0 && t->nb[3] % 4 == 0;
     };
+    // The native sm_61 dp4a path handles these calls instead; it also owns the dense B=3..8 crossover.
+    if (ggml_cuda_fattn_dp4a_sm61_eligible(device, dst)) {
+        return false;
+    }
     return Q->ne[1] <= max_rows && (D == 64 || D == 128 || D == 256 || D == 512) && V->ne[0] == D && (rows ? rows->ne[0] : K->ne[1]) % FATTN_KQ_STRIDE == 0 && (!rows || (mask && K->ne[3] == 1)) &&
         (K->type == GGML_TYPE_Q8_0 || K->type == GGML_TYPE_Q4_0) && V->type == K->type && aligned(K) && aligned(V) &&
         max_bias == 0.0f && logit_softcap == 0.0f && (!ggml_flash_attn_ext_has_bias(dst) || ggml_flash_attn_ext_bias_is_indexed(dst)) &&
